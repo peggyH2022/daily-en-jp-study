@@ -1,0 +1,1779 @@
+/** @OnlyCurrentDoc */
+
+function getProfileMap_(sheet) {
+  const data = sheet.getDataRange().getValues();
+  const map = {};
+  for (let i = 1; i < data.length; i++) {
+    if (data[i][0]) map[data[i][0]] = { value: data[i][1], row: i + 1 };
+  }
+  return map;
+}
+
+function getWebAppToken_() {
+  const props = PropertiesService.getScriptProperties();
+  let token = props.getProperty('WEB_APP_TOKEN');
+  if (!token) {
+    token = Utilities.getUuid().replace(/-/g, '');
+    props.setProperty('WEB_APP_TOKEN', token);
+  }
+  return token;
+}
+
+function getWebAppBaseUrl_() {
+  return PropertiesService.getScriptProperties().getProperty('WEB_APP_URL')
+    || ScriptApp.getService().getUrl()
+    || '';
+}
+
+function getTierMode_(profileMap) {
+  let raw = '';
+  try {
+    if (profileMap && profileMap['TIER_MODE'] && profileMap['TIER_MODE'].value) {
+      raw = String(profileMap['TIER_MODE'].value);
+    } else {
+      const ss = SpreadsheetApp.getActiveSpreadsheet();
+      if (ss) {
+        const profileSheet = ss.getSheetByName('User_Profile');
+        if (profileSheet) {
+          const pMap = getProfileMap_(profileSheet);
+          if (pMap['TIER_MODE'] && pMap['TIER_MODE'].value) {
+            raw = String(pMap['TIER_MODE'].value);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    raw = '';
+  }
+  if (!raw) {
+    raw = String(PropertiesService.getScriptProperties().getProperty('TIER_MODE') || '');
+  }
+  const mode = raw.trim().toUpperCase();
+  if (mode === 'PRO' || mode === 'FREE' || mode === 'AUTO') {
+    return mode;
+  }
+  return 'AUTO';
+}
+
+function escapeHtml_(text) {
+  return String(text || '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function sortModelsByTier_(modelNames, tierMode) {
+  const mode = tierMode || 'AUTO';
+  const list = [];
+  for (let i = 0; i < modelNames.length; i++) {
+    const mName = String(modelNames[i] || '');
+    if (mName.toLowerCase().indexOf('customtools') === -1) {
+      list.push(mName);
+    }
+  }
+  const score = function(name) {
+    const lower = String(name || '').toLowerCase();
+    let s = 0;
+    if (mode === 'FREE') {
+      if (lower.indexOf('flash') !== -1) s += 100;
+      if (lower.indexOf('pro') !== -1) s -= 100;
+    } else {
+      if (lower.indexOf('pro') !== -1) s += 100;
+      if (lower.indexOf('flash') !== -1) s += 50;
+    }
+    if (lower.indexOf('lite') !== -1) s -= 10;
+    if (lower.indexOf('preview') !== -1 || lower.indexOf('exp') !== -1) s -= 20;
+    const verMatch = lower.match(/gemini-(\d+(?:\.\d+)?)/);
+    if (verMatch) s += parseFloat(verMatch[1]) * 5;
+    return s;
+  };
+  list.sort(function(a, b) { return score(b) - score(a); });
+  return list;
+}
+
+function getAvailableModels_(apiKey, forceRefresh = false, tierMode = null) {
+  const mode = tierMode || getTierMode_(null);
+  const cache = CacheService.getScriptCache();
+  if (!forceRefresh) {
+    const cached = cache.get('ACTIVE_GEMINI_MODELS_V2');
+    if (cached) {
+      return sortModelsByTier_(JSON.parse(cached), mode);
+    }
+  }
+
+  const listUrl = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(apiKey);
+  const res = UrlFetchApp.fetch(listUrl, { muteHttpExceptions: true });
+  const data = JSON.parse(res.getContentText());
+  if (!data.models) throw new Error('無法取得可用模型清單：' + res.getContentText());
+
+  const modelList = [];
+  for (let i = 0; i < data.models.length; i++) {
+    const m = data.models[i];
+    const name = String(m.name || '').toLowerCase();
+    const methods = m.supportedGenerationMethods || [];
+    const verMatch = name.match(/gemini-(\d+(?:\.\d+)?)/);
+    const version = verMatch ? parseFloat(verMatch[1]) : 0;
+    const isEligible = version >= 3 &&
+      name.indexOf('embedding') === -1 && name.indexOf('image') === -1 &&
+      name.indexOf('audio') === -1 && name.indexOf('tts') === -1 &&
+      name.indexOf('live') === -1 && name.indexOf('vision') === -1 &&
+      name.indexOf('customtools') === -1 &&
+      methods.indexOf('generateContent') !== -1;
+    if (isEligible) {
+      modelList.push(String(m.name).replace('models/', ''));
+    }
+  }
+
+  if (modelList.length === 0) throw new Error('找不到可用的 Gemini 3+ 文字生成模型');
+
+  cache.put('ACTIVE_GEMINI_MODELS_V2', JSON.stringify(modelList), 21600);
+  return sortModelsByTier_(modelList, mode);
+}
+
+function callGemini_(prompt, expectJson = true, profileMap = null) {
+  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
+  if (!apiKey) throw new Error('請先在「專案設定 > 指令碼屬性」新增 GEMINI_API_KEY');
+
+  const tierMode = getTierMode_(profileMap);
+  const models = getAvailableModels_(apiKey, false, tierMode);
+  const errors = [];
+  const backoffMs = [5000, 12000];
+  const maxModels = Math.min(models.length, 5);
+
+  const previewModels = [];
+  for (let p = 0; p < maxModels; p++) {
+    previewModels.push(models[p]);
+  }
+  Logger.log('[Gemini] TIER_MODE=' + tierMode + '，候選模型順序：' + previewModels.join(' -> '));
+
+  for (let i = 0; i < maxModels; i++) {
+    const model = models[i];
+    const url = 'https://generativelanguage.googleapis.com/v1beta/models/' + model + ':generateContent?key=' + encodeURIComponent(apiKey);
+    const payload = {
+      contents: [{ parts: [{ text: prompt }] }],
+      generationConfig: expectJson ? { responseMimeType: 'application/json' } : {}
+    };
+
+    for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
+      Logger.log('[Gemini] 嘗試模型 (' + (i + 1) + '/' + maxModels + ')：' + model + '（第 ' + (attempt + 1) + ' 次）');
+      const res = UrlFetchApp.fetch(url, {
+        method: 'post',
+        contentType: 'application/json',
+        payload: JSON.stringify(payload),
+        muteHttpExceptions: true
+      });
+      const code = res.getResponseCode();
+      Logger.log('[Gemini] 模型 ' + model + ' 回應 HTTP ' + code);
+
+      const rawText = res.getContentText();
+      let json = {};
+      try {
+        json = JSON.parse(rawText);
+      } catch (e) {
+        json = {};
+      }
+
+      if (code === 200 && json.candidates && json.candidates[0]) {
+        const text = json.candidates[0].content.parts[0].text;
+        if (!expectJson) return text;
+        try {
+          return JSON.parse(text);
+        } catch (parseErr) {
+          Logger.log('[Gemini] 模型 ' + model + ' JSON 解析失敗，切換備援模型：' + parseErr.message);
+          errors.push('[' + model + '] JSON 解析失敗：' + parseErr.message);
+          break;
+        }
+      }
+
+      const errMsg = json.error ? json.error.message : ('HTTP ' + code);
+      if (code === 400 && errMsg.toLowerCase().indexOf('api key') !== -1) {
+        throw new Error(errMsg);
+      }
+
+      const isTierLimit = (code === 402 || code === 403 ||
+        (code === 429 && /billing|limit:\s*0|not enabled/i.test(errMsg)));
+      if (isTierLimit) {
+        const cleanErr = String(errMsg || '').replace(/\s+/g, ' ').slice(0, 250);
+        Logger.log('[Gemini] 模型 ' + model + ' 權限或帳單額度受限（HTTP ' + code + '），立即降級切換下一個備援模型。原因：' + cleanErr);
+        errors.push('[' + model + '] ' + errMsg);
+        break;
+      }
+
+      const isTransientCode = (code === 429 || code === 500 || code === 502 || code === 503 || code === 504);
+      if (isTransientCode && attempt < backoffMs.length) {
+        Logger.log('[Gemini] 模型 ' + model + ' 遇暫時性錯誤（HTTP ' + code + '），等待 ' + (backoffMs[attempt] / 1000) + ' 秒後重試...');
+        Utilities.sleep(backoffMs[attempt]);
+        continue;
+      }
+
+      Logger.log('[Gemini] 模型 ' + model + ' 失敗，順延切換下一個備援模型：' + errMsg);
+      errors.push('[' + model + '] ' + errMsg);
+      break;
+    }
+    Utilities.sleep(1500);
+  }
+  CacheService.getScriptCache().remove('ACTIVE_GEMINI_MODELS_V2');
+  throw new Error('所有備援模型皆暫時無法使用：\n' + errors.join('\n'));
+}
+
+function md5Hex_(text) {
+  const bytes = Utilities.computeDigest(Utilities.DigestAlgorithm.MD5, String(text || ''), Utilities.Charset.UTF_8);
+  let hex = '';
+  for (let i = 0; i < bytes.length; i++) {
+    const val = (bytes[i] < 0) ? (bytes[i] + 256) : bytes[i];
+    const part = val.toString(16);
+    hex += (part.length === 1 ? '0' : '') + part;
+  }
+  return hex;
+}
+
+function isCloudTtsEnabled_(profileMap) {
+  if (getTierMode_(profileMap) === 'FREE') return false;
+  const ttsKey = PropertiesService.getScriptProperties().getProperty('CLOUD_TTS_API_KEY');
+  return Boolean(ttsKey && String(ttsKey).trim());
+}
+
+function synthesizeSpeech_(text, lang, speedMode, profileMap) {
+  const tierMode = getTierMode_(profileMap);
+  if (tierMode === 'FREE') {
+    return { fallback: true, reason: 'FREE_MODE' };
+  }
+  const ttsKey = String(PropertiesService.getScriptProperties().getProperty('CLOUD_TTS_API_KEY') || '').trim();
+  if (!ttsKey) {
+    return { fallback: true, reason: 'NO_TTS_KEY' };
+  }
+
+  const safeLang = (lang === 'ja-JP' || lang === 'en-US') ? lang : '';
+  if (!safeLang) {
+    return { fallback: true, reason: 'UNSUPPORTED_LANG' };
+  }
+
+  const cleanText = safeLang === 'ja-JP' ? stripFurigana_(text) : String(text || '').trim();
+  if (!cleanText || cleanText.length > 300) {
+    return { fallback: true, reason: 'INVALID_TEXT_LENGTH' };
+  }
+
+  const isSlow = (speedMode === 'slow');
+  let voiceName = 'en-US-Neural2-F';
+  let speakingRate = isSlow ? 0.7 : 0.95;
+  if (safeLang === 'ja-JP') {
+    voiceName = 'ja-JP-Neural2-B';
+    speakingRate = isSlow ? 0.6 : 1.0;
+  }
+
+  const cache = CacheService.getScriptCache();
+  const cacheKey = 'TTS_V1_' + md5Hex_(safeLang + '|' + speakingRate + '|' + cleanText);
+  const cachedAudio = cache.get(cacheKey);
+  if (cachedAudio) {
+    return { fallback: false, audioContent: cachedAudio, mimeType: 'audio/mpeg', source: 'cloud-tts-cache' };
+  }
+
+  const ttsUrl = 'https://texttospeech.googleapis.com/v1/text:synthesize?key=' + encodeURIComponent(ttsKey);
+  const payload = {
+    input: { text: cleanText },
+    voice: { languageCode: safeLang, name: voiceName },
+    audioConfig: {
+      audioEncoding: 'MP3',
+      speakingRate: speakingRate
+    }
+  };
+
+  try {
+    const res = UrlFetchApp.fetch(ttsUrl, {
+      method: 'post',
+      contentType: 'application/json',
+      payload: JSON.stringify(payload),
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    const rawText = res.getContentText();
+    if (code === 200) {
+      const json = JSON.parse(rawText);
+      if (json && json.audioContent) {
+        if (json.audioContent.length < 95000) {
+          cache.put(cacheKey, json.audioContent, 21600);
+        }
+        return { fallback: false, audioContent: json.audioContent, mimeType: 'audio/mpeg', source: 'cloud-tts' };
+      }
+    }
+    Logger.log('[TTS] Cloud TTS 呼叫失敗（HTTP ' + code + '），自動降級瀏覽器語音：' + rawText.slice(0, 200));
+    return { fallback: true, reason: 'HTTP_' + code };
+  } catch (err) {
+    Logger.log('[TTS] Cloud TTS 發生例外，自動降級瀏覽器語音：' + err.message);
+    return { fallback: true, reason: 'EXCEPTION' };
+  }
+}
+
+function synthesizeSpeech(token, text, lang, speedMode) {
+  if (!token || token !== getWebAppToken_()) {
+    throw new Error('驗證失敗');
+  }
+  return synthesizeSpeech_(text, lang, speedMode, null);
+}
+
+// 測試用：檢查 TIER_MODE 與 Cloud TTS 連線／降級狀態（不寫入任何工作表）
+function testTtsConnection() {
+  const mode = getTierMode_(null);
+  const enabled = isCloudTtsEnabled_(null);
+  Logger.log('[TTS Test] TIER_MODE=' + mode + '，Cloud TTS 啟用狀態=' + enabled);
+  const resNormal = synthesizeSpeech_('駅(えき)まで歩(ある)きます', 'ja-JP', 'normal', null);
+  const resSlow = synthesizeSpeech_('駅(えき)まで歩(ある)きます', 'ja-JP', 'slow', null);
+  Logger.log('[TTS Test] 日語正常結果：fallback=' + resNormal.fallback + '，source/reason=' + (resNormal.source || resNormal.reason));
+  Logger.log('[TTS Test] 日語慢速結果：fallback=' + resSlow.fallback + '，source/reason=' + (resSlow.source || resSlow.reason));
+}
+
+
+function isTransientError_(err) {
+  const msg = String(err && err.message ? err.message : err).toLowerCase();
+  return /429|500|502|503|504|overloaded|high demand|temporarily|server error|timeout|timed out|service invoked too many times|rate limit/.test(msg);
+}
+
+function clearOneTimeRetryTriggers_(handlerName) {
+  const triggers = ScriptApp.getProjectTriggers();
+  triggers.forEach(t => {
+    if (t.getHandlerFunction() === handlerName) {
+      ScriptApp.deleteTrigger(t);
+    }
+  });
+}
+
+function scheduleTransientRetry_(handlerName, delayMinutes = 15) {
+  const props = PropertiesService.getScriptProperties();
+  const key = `RETRY_DATE_${handlerName}`;
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+
+  if (props.getProperty(key) === todayStr) {
+    Logger.log(`[AutoRetry] 今日已排程或補跑過 ${handlerName}，不再重複排程。`);
+    return false;
+  }
+
+  clearOneTimeRetryTriggers_(handlerName);
+  ScriptApp.newTrigger(handlerName)
+    .timeBased()
+    .after(delayMinutes * 60 * 1000)
+    .create();
+  props.setProperty(key, todayStr);
+  Logger.log(`[AutoRetry] 已排程 ${delayMinutes} 分鐘後自動補跑 ${handlerName}。`);
+  return true;
+}
+
+function runWithAutoRetry_(retryHandlerName, fn) {
+  try {
+    fn();
+    clearOneTimeRetryTriggers_(retryHandlerName);
+  } catch (err) {
+    if (isTransientError_(err)) {
+      const scheduled = scheduleTransientRetry_(retryHandlerName, 15);
+      if (scheduled) return;
+    }
+    throw err;
+  }
+}
+
+function retryDailyLesson() {
+  clearOneTimeRetryTriggers_('retryDailyLesson');
+  sendDailyLesson();
+}
+
+// 一鍵重建單一主觸發器（先清除舊的 sendDailyLesson 防重複，依 User_Profile Send_Hour 或預設 20:00-21:00）
+function setupDailyTrigger() {
+  let sendHour = 20;
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    if (ss) {
+      const profileSheet = ss.getSheetByName('User_Profile');
+      if (profileSheet) {
+        const profile = getProfileMap_(profileSheet);
+        if (profile['Send_Hour'] && profile['Send_Hour'].value !== '') {
+          const parsedHour = Number(profile['Send_Hour'].value);
+          if (!isNaN(parsedHour) && parsedHour >= 0 && parsedHour <= 23) {
+            sendHour = Math.floor(parsedHour);
+          }
+        }
+      }
+    }
+  } catch (e) {
+    sendHour = 20;
+  }
+
+  clearOneTimeRetryTriggers_('sendDailyLesson');
+  ScriptApp.newTrigger('sendDailyLesson')
+    .timeBased()
+    .everyDays(1)
+    .atHour(sendHour)
+    .inTimezone('Asia/Taipei')
+    .create();
+  Logger.log('[Trigger] 已重建單一主觸發器：每天 ' + sendHour + ':00-' + ((sendHour + 1) % 24) + ':00 (Asia/Taipei) 執行 sendDailyLesson。');
+}
+
+// 1. 每日晚上定時寄信（僅使用 MailApp，支援預覽模式、防重複與自動補跑）
+function sendDailyLesson(options) {
+  const isPreview = Boolean(options && options.isPreview === true);
+  const execute = () => sendDailyLessonCore_(options);
+
+  if (isPreview) {
+    execute();
+    return;
+  }
+  runWithAutoRetry_('retryDailyLesson', execute);
+}
+
+function stripFurigana_(text) {
+  return String(text || '')
+    .replace(/[（(][\u3040-\u309F\u30A0-\u30FFー・\s]+[）)]/g, '')
+    .trim();
+}
+
+function sendDailyLessonCore_(options) {
+  const isPreview = Boolean(options && options.isPreview === true);
+  const forceWeekly = Boolean(options && (options.forceSaturday === true || options.forceSunday === true));
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const profileSheet = ss.getSheetByName('User_Profile');
+  const logSheet = ss.getSheetByName('Daily_Log');
+  const profile = getProfileMap_(profileSheet);
+
+  const email = profile['Recipient_Email'].value;
+  const topic = profile['Current_Topic'].value;
+  const jpLevel = profile['JP_Level'].value;
+  const enLevel = profile['EN_Level'].value;
+
+  const logs = logSheet.getDataRange().getValues();
+  const now = new Date();
+  const todayStr = Utilities.formatDate(now, 'Asia/Taipei', 'yyyy-MM-dd');
+
+  if (!isPreview) {
+    for (let i = 1; i < logs.length; i++) {
+      const rowDateStr = logs[i][0] instanceof Date
+        ? Utilities.formatDate(logs[i][0], 'Asia/Taipei', 'yyyy-MM-dd')
+        : String(logs[i][0] || '').trim().slice(0, 10);
+      if (rowDateStr === todayStr) {
+        Logger.log(`[Skip] Daily_Log 已存在 ${todayStr} 的紀錄，略過重複寄送。`);
+        return;
+      }
+    }
+  }
+
+  const dayOfWeek = Number(Utilities.formatDate(now, 'Asia/Taipei', 'u'));
+  const isSaturday = forceWeekly || (dayOfWeek === 6);
+  const monStr = Utilities.formatDate(new Date(now.getTime() - 5 * 86400000), 'Asia/Taipei', 'yyyy-MM-dd');
+  const friStr = Utilities.formatDate(new Date(now.getTime() - 1 * 86400000), 'Asia/Taipei', 'yyyy-MM-dd');
+
+  const recentPairs = [];
+  const weakPool = [];
+  const weekdayPool = [];
+  const seenWeeklyJp = {};
+  let dueReview = null;
+
+  for (let i = 1; i < logs.length; i++) {
+    const jpText = logs[i][4];
+    const jpRead = logs[i][5] || '';
+    const enText = logs[i][6] || '';
+
+    if (i >= logs.length - 10 && jpText) {
+      recentPairs.push(`${jpText}（${enText}）`);
+    }
+
+    const nextReview = logs[i][11]
+      ? Utilities.formatDate(new Date(logs[i][11]), 'Asia/Taipei', 'yyyy-MM-dd')
+      : '';
+    if (!dueReview && nextReview && nextReview <= todayStr && logs[i][13] !== 'Mastered') {
+      dueReview = { row: i + 1, jp: stripFurigana_(jpText), en: enText };
+    }
+
+    if (isSaturday && jpText && !seenWeeklyJp[jpText]) {
+      const rowDateStr = logs[i][0] instanceof Date
+        ? Utilities.formatDate(logs[i][0], 'Asia/Taipei', 'yyyy-MM-dd')
+        : String(logs[i][0] || '').trim().slice(0, 10);
+      const rowResult = logs[i][10];
+      const rowStatus = logs[i][13];
+      const itemText = `${stripFurigana_(jpText)}（${jpRead} / ${enText}）`;
+
+      if (rowStatus !== 'Mastered' && (rowResult === '需複習' || rowStatus === 'Pending')) {
+        weakPool.push(itemText);
+        seenWeeklyJp[jpText] = true;
+      } else if (rowDateStr >= monStr && rowDateStr <= friStr) {
+        weekdayPool.push(itemText);
+        seenWeeklyJp[jpText] = true;
+      }
+    }
+  }
+
+  let weeklyReviewPool = [];
+  if (isSaturday) {
+    weeklyReviewPool = weakPool.slice(-6).concat(weekdayPool).slice(0, 12);
+    if (weeklyReviewPool.length < 4 && recentPairs.length > 0) {
+      weeklyReviewPool = weeklyReviewPool.concat(recentPairs.slice(-6)).slice(0, 12);
+    }
+  }
+  const hasWeeklyReview = isSaturday && weeklyReviewPool.length > 0;
+
+  const prompt = `
+你是一位專業且親切的英日雙語家教，請為台灣學習者設計今日的「每日一句」。
+【學習設定】
+- 主題：${topic}
+- 日文程度：${jpLevel} / 英文程度：${enLevel}
+- 最近學過（請勿重複出題，並可從中挑選有關聯的句子做差異比較）：
+${recentPairs.length > 0 ? recentPairs.join('\n') : '無'}
+${dueReview ? `- 今日需順便出 1 題舊句複習題，舊句為：日文「${dueReview.jp}」/ 英文「${dueReview.en}」` : ''}
+${hasWeeklyReview ? `- 今日為週六總複習日，請額外從以下「最不熟＋本週一至五」教學內容中，出 6 題總複習選擇題（3 題文法、3 題單字），放入 sunday_review 陣列：\n${weeklyReviewPool.join('\n')}` : ''}
+
+請嚴格回傳 JSON 格式（answer 只能填 A、B、C 或 D 單一英文字母），欄位如下：
+{
+  "jp_sentence": "日文原句（含漢字，嚴禁加上括號假名標音）",
+  "jp_reading": "完整假名標音，漢字請用括號標出讀音，例如：駅(えき)まで歩(ある)きます",
+  "en_sentence": "對應的道地英文句子",
+  "en_ipa": "英文整句或關鍵字 IPA 音標",
+  "zh_meaning": "自然中文翻譯",
+  "aa_bb_note": "語感對照說明，明確寫出【日文 AA = 英文 BB】的對應邏輯",
+  "jp_grammar": "日文文法重點拆解（繁體中文）",
+  "en_grammar": "英文文法重點拆解（繁體中文）",
+  "grammar_diff": "若今日新句與上述『最近學過』的某句有相似詞彙、助詞或句型（例如『京都行き』vs『東京駅に行きます』），請比較兩者在詞性結構、語氣與使用情境的差異（英日皆可補充）；若無明顯關聯則填 null",
+  "vocab": [
+    {"jp": "單字", "jp_reading": "假名", "en": "English word", "en_ipa": "/IPA/", "zh": "中文解釋"}
+  ],
+  "quiz_1_jp": {
+    "question": "題目1（給中文句子，挖空日文關鍵字）",
+    "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"],
+    "answer": "A",
+    "explanation": "簡短解析"
+  },
+  "quiz_2_en": {
+    "question": "題目2（給日文句子，選出正確英文翻譯）",
+    "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"],
+    "answer": "B",
+    "explanation": "簡短解析"
+  },
+  "quiz_vocab": {
+    "question": "單字題（從上方 vocab 挑 1 個核心單字，交替採用『看中文選英日配對』或『看日文選中英配對』）",
+    "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"],
+    "answer": "D",
+    "explanation": "簡短解析"
+  },
+  "quiz_3_review": ${dueReview ? '{"question": "題目3（舊句複習選擇題）", "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"], "answer": "C", "explanation": "解析"}' : 'null'},
+  "sunday_review": ${hasWeeklyReview ? '[{"type": "文法或單字", "question": "週六總複習題目（共6題：3題文法、3題單字）", "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"], "answer": "A", "explanation": "簡短解析"}]' : 'null'}
+}`;
+
+  const lesson = callGemini_(prompt, true, profile);
+  const cleanJpSentence = stripFurigana_(lesson.jp_sentence);
+  const weeklyReviewList = Array.isArray(lesson.sunday_review) ? lesson.sunday_review : null;
+
+  let quizLink = '';
+  if (!isPreview) {
+    const nextReviewDate = new Date();
+    nextReviewDate.setDate(nextReviewDate.getDate() + 3);
+    const quizPayload = {
+      q1: lesson.quiz_1_jp,
+      q2: lesson.quiz_2_en,
+      q_vocab: lesson.quiz_vocab,
+      q3: lesson.quiz_3_review,
+      q3_source_row: (dueReview && lesson.quiz_3_review) ? dueReview.row : null,
+      sunday_review: weeklyReviewList,
+      study_notes: {
+        zh_meaning: lesson.zh_meaning || '',
+        aa_bb_note: lesson.aa_bb_note || '',
+        vocab: Array.isArray(lesson.vocab) ? lesson.vocab : []
+      }
+    };
+    logSheet.appendRow([
+      todayStr, topic, jpLevel, enLevel,
+      cleanJpSentence, lesson.jp_reading, lesson.en_sentence, lesson.en_ipa,
+      JSON.stringify(quizPayload),
+      '', '', Utilities.formatDate(nextReviewDate, 'Asia/Taipei', 'yyyy-MM-dd'), 0, 'Pending'
+    ]);
+    const newRowIndex = logSheet.getLastRow();
+
+    const webAppUrl = getWebAppBaseUrl_();
+    const token = getWebAppToken_();
+    quizLink = webAppUrl ? (webAppUrl + '?row=' + newRowIndex + '&token=' + encodeURIComponent(token)) : '';
+  }
+
+  let vocabHtml = '';
+  const vocabList = Array.isArray(lesson.vocab) ? lesson.vocab : [];
+  for (let vIdx = 0; vIdx < vocabList.length; vIdx++) {
+    const v = vocabList[vIdx];
+    vocabHtml += '<li><b>' + escapeHtml_(v.jp) + '</b>（' + escapeHtml_(v.jp_reading) + '） / <b>' +
+      escapeHtml_(v.en) + '</b> ' + escapeHtml_(v.en_ipa) + ' — ' + escapeHtml_(v.zh) + '</li>';
+  }
+
+  const diffBlock = lesson.grammar_diff
+    ? `<div style="background: #fff8e1; padding: 14px; border-radius: 8px; border-left: 4px solid #f9ab00; margin-top: 16px;">
+         <h3 style="margin: 0 0 6px 0; color: #b06000; font-size: 16px;">溫故知新：相似句型差異比較</h3>
+         <p style="margin: 0;">${lesson.grammar_diff}</p>
+       </div>`
+    : '';
+
+  const weeklyBlock = weeklyReviewList && weeklyReviewList.length > 0
+    ? `<div style="background: #e8f0fe; padding: 14px; border-radius: 8px; border-left: 4px solid #1967d2; margin-top: 16px;">
+         <h3 style="margin: 0 0 6px 0; color: #1967d2; font-size: 16px;">
+           <span style="background:#1967d2;color:#fff;padding:2px 6px;border-radius:4px;font-size:12px;margin-right:6px;">WEEKLY</span>週六總複習加碼
+         </h3>
+         <p style="margin: 0;">今晚測驗額外包含 <b>${weeklyReviewList.length} 題</b>總複習（涵蓋近期需複習句型與本週一至五的文法及單字），點擊下方按鈕即可一併作答。</p>
+       </div>`
+    : '';
+
+  const ctaBlock = isPreview
+    ? '<p style="color:#5f6368;background:#f1f3f4;padding:12px;border-radius:8px;font-size:14px;">[測試預覽模式] 此信件未寫入 Daily_Log，故不產生手機測驗作答連結，不會影響任何學習紀錄。</p>'
+    : (quizLink
+        ? '<a href="' + quizLink + '" style="display:inline-block;background:#1a73e8;color:#ffffff;text-decoration:none;padding:14px 28px;border-radius:8px;font-size:16px;font-weight:bold;">進入手機版小測驗（一鍵作答）</a>'
+        : '<p style="color:#d93025;">尚未取得測驗網頁連結，請檢查 WEB_APP_URL 屬性設定。</p>');
+
+  const htmlBody = `<!DOCTYPE html>
+<html>
+<head><meta charset="UTF-8"></head>
+<body style="font-family: 'Noto Sans TC', Arial, sans-serif; max-width: 600px; margin: auto; line-height: 1.6; color: #222;">
+  <h2 style="color: #1a73e8; margin-bottom: 12px;">今晚的英日雙語一句（${topic}）</h2>
+  <div style="background: #f8f9fa; padding: 16px; border-radius: 8px; border-left: 4px solid #1a73e8;">
+    <p style="font-size: 18px; margin: 0;">
+      <span style="background:#e8f0fe;color:#1967d2;padding:2px 6px;border-radius:4px;font-size:12px;font-weight:bold;margin-right:6px;">JP</span>
+      <b>${cleanJpSentence}</b>
+    </p>
+    <p style="color: #555; margin: 4px 0 12px 0;">讀音：${lesson.jp_reading}</p>
+    <p style="font-size: 17px; margin: 0;">
+      <span style="background:#e6f4ea;color:#137333;padding:2px 6px;border-radius:4px;font-size:12px;font-weight:bold;margin-right:6px;">EN</span>
+      <b>${lesson.en_sentence}</b>
+    </p>
+    <p style="color: #555; margin: 4px 0 12px 0;">音標：${lesson.en_ipa}</p>
+    <p style="margin: 0; color: #0d652d;"><b>中文：</b>${lesson.zh_meaning}</p>
+  </div>
+
+  <h3 style="margin-top: 20px;">雙語對照（日文 AA ＝ 英文 BB）</h3>
+  <p>${lesson.aa_bb_note}</p>
+
+  <h3>文法拆解</h3>
+  <ul>
+    <li><b>日文文法：</b>${lesson.jp_grammar}</li>
+    <li><b>英文文法：</b>${lesson.en_grammar}</li>
+  </ul>
+
+  ${diffBlock}
+
+  <h3>核心單字</h3>
+  <ul>${vocabHtml}</ul>
+
+  ${weeklyBlock}
+
+  <div style="margin: 28px 0; text-align: center;">
+    ${ctaBlock}
+  </div>
+</body>
+</html>`;
+
+  const subjectPrefix = isPreview ? '[測試預覽] ' : '';
+  MailApp.sendEmail({
+    to: email,
+    subject: `${subjectPrefix}[英日每日一句] ${todayStr} | ${topic}${weeklyReviewList ? '（含週六總複習）' : ''}`,
+    htmlBody: htmlBody
+  });
+}
+
+
+// 測試用：寄出一般每日預覽信（不寫入紀錄）
+function testPreviewLesson() {
+  sendDailyLesson({ isPreview: true });
+}
+
+// 測試用：寄出週六總複習預覽信（不寫入紀錄）
+function testPreviewSaturdayLesson() {
+  sendDailyLesson({ isPreview: true, forceSaturday: true });
+}
+
+function getLearningStats_(logSheet, profile) {
+  const logs = logSheet.getDataRange().getValues();
+  let totalLearned = 0;
+  let masteredCount = 0;
+  for (let i = 1; i < logs.length; i++) {
+    if (logs[i][4] || logs[i][0]) {
+      totalLearned++;
+      if (String(logs[i][13] || '').trim() === 'Mastered') {
+        masteredCount++;
+      }
+    }
+  }
+  const consecutiveCorrect = (profile && profile['Consecutive_Correct'])
+    ? (Number(profile['Consecutive_Correct'].value || 0) || 0)
+    : 0;
+  return {
+    totalLearned: totalLearned,
+    masteredCount: masteredCount,
+    consecutiveCorrect: consecutiveCorrect
+  };
+}
+
+function getHistoryRecords_(logSheet, maxCount) {
+  const limit = maxCount || 120;
+  const logs = logSheet.getDataRange().getValues();
+  const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
+  const records = [];
+  for (let i = logs.length - 1; i >= 1 && records.length < limit; i--) {
+    const jpRaw = logs[i][4];
+    if (!jpRaw) continue;
+    const dateStr = logs[i][0] instanceof Date
+      ? Utilities.formatDate(logs[i][0], 'Asia/Taipei', 'yyyy-MM-dd')
+      : String(logs[i][0] || '').trim().slice(0, 10);
+    const nextReviewStr = logs[i][11]
+      ? (logs[i][11] instanceof Date
+        ? Utilities.formatDate(logs[i][11], 'Asia/Taipei', 'yyyy-MM-dd')
+        : String(logs[i][11]).trim().slice(0, 10))
+      : '';
+    const isCorrectLabel = String(logs[i][10] || '').trim();
+    const status = String(logs[i][13] || 'Pending').trim();
+    const needsReview = (status !== 'Mastered') &&
+      (isCorrectLabel === '需複習' || status === 'Pending' || (Boolean(nextReviewStr) && nextReviewStr <= todayStr));
+
+    let zhMeaning = '';
+    try {
+      const parsed = logs[i][8] ? JSON.parse(logs[i][8]) : null;
+      if (parsed && parsed.study_notes && parsed.study_notes.zh_meaning) {
+        zhMeaning = String(parsed.study_notes.zh_meaning);
+      }
+    } catch (parseErr) {
+      zhMeaning = '';
+    }
+
+    records.push({
+      rowIndex: i + 1,
+      date: dateStr,
+      topic: String(logs[i][1] || ''),
+      jpSentence: stripFurigana_(jpRaw),
+      jpReading: String(logs[i][5] || ''),
+      enSentence: String(logs[i][6] || ''),
+      enIpa: String(logs[i][7] || ''),
+      zhMeaning: zhMeaning,
+      isCorrectLabel: isCorrectLabel,
+      nextReviewDate: nextReviewStr,
+      reviewCount: Number(logs[i][12] || 0),
+      status: status,
+      needsReview: needsReview
+    });
+  }
+  return records;
+}
+
+function getClientTtsScript_() {
+  return [
+    'var currentAudio = null;',
+    'var audioCache = {};',
+    'var cachedVoices = [];',
+    'function loadBrowserVoices() {',
+    '  if (\'speechSynthesis\' in window && window.speechSynthesis.getVoices) {',
+    '    cachedVoices = window.speechSynthesis.getVoices() || [];',
+    '  }',
+    '}',
+    'if (\'speechSynthesis\' in window) {',
+    '  loadBrowserVoices();',
+    '  window.speechSynthesis.onvoiceschanged = loadBrowserVoices;',
+    '}',
+    'function stripFuriganaJs(text) {',
+    '  return String(text || \'\').replace(/[（(][\\u3040-\\u309F\\u30A0-\\u30FFー・\\s]+[）)]/g, \'\').trim();',
+    '}',
+    'function pickBestVoice(lang) {',
+    '  loadBrowserVoices();',
+    '  var prefix = String(lang || \'\').toLowerCase().slice(0, 2);',
+    '  var matched = [];',
+    '  for (var i = 0; i < cachedVoices.length; i++) {',
+    '    var v = cachedVoices[i];',
+    '    if (v && v.lang && v.lang.toLowerCase().indexOf(prefix) === 0) {',
+    '      matched.push(v);',
+    '    }',
+    '  }',
+    '  if (matched.length === 0) return null;',
+    '  var best = matched[0];',
+    '  var bestScore = -999;',
+    '  for (var j = 0; j < matched.length; j++) {',
+    '    var mv = matched[j];',
+    '    var nameLower = String(mv.name || \'\').toLowerCase();',
+    '    var s = 0;',
+    '    if (mv.lang.toLowerCase() === String(lang || \'\').toLowerCase()) s += 20;',
+    '    if (mv.localService) s += 15;',
+    '    if (nameLower.indexOf(\'enhanced\') !== -1 || nameLower.indexOf(\'premium\') !== -1 || nameLower.indexOf(\'natural\') !== -1) s += 30;',
+    '    if (prefix === \'ja\' && (nameLower.indexOf(\'kyoko\') !== -1 || nameLower.indexOf(\'otoya\') !== -1 || nameLower.indexOf(\'google\') !== -1 || nameLower.indexOf(\'haruka\') !== -1)) s += 25;',
+    '    if (prefix === \'en\' && (nameLower.indexOf(\'samantha\') !== -1 || nameLower.indexOf(\'daniel\') !== -1 || nameLower.indexOf(\'google us\') !== -1 || nameLower.indexOf(\'alex\') !== -1)) s += 25;',
+    '    if (s > bestScore) { bestScore = s; best = mv; }',
+    '  }',
+    '  return best;',
+    '}',
+    'function stopAllSpeech() {',
+    '  if (currentAudio) {',
+    '    try { currentAudio.pause(); currentAudio.currentTime = 0; } catch (e) {}',
+    '    currentAudio = null;',
+    '  }',
+    '  if (\'speechSynthesis\' in window) {',
+    '    try { window.speechSynthesis.cancel(); } catch (e) {}',
+    '  }',
+    '}',
+    'function speakBrowser(cleanText, lang, speedMode) {',
+    '  if (!(\'speechSynthesis\' in window)) {',
+    '    alert(\'此瀏覽器不支援語音朗讀，請改用 Safari 或 Chrome 開啟\');',
+    '    return;',
+    '  }',
+    '  stopAllSpeech();',
+    '  var utter = new SpeechSynthesisUtterance(cleanText);',
+    '  utter.lang = lang;',
+    '  if (String(lang || \'\').indexOf(\'ja\') === 0) {',
+    '    utter.rate = (speedMode === \'slow\') ? 0.5 : 1.0;',
+    '  } else {',
+    '    utter.rate = (speedMode === \'slow\') ? 0.65 : 0.95;',
+    '  }',
+    '  var bestVoice = pickBestVoice(lang);',
+    '  if (bestVoice) utter.voice = bestVoice;',
+    '  window.speechSynthesis.speak(utter);',
+    '}',
+    'function playBase64Audio(dataUri, cleanText, lang, speedMode) {',
+    '  stopAllSpeech();',
+    '  var audio = new Audio(dataUri);',
+    '  currentAudio = audio;',
+    '  var p = audio.play();',
+    '  if (p && typeof p.catch === \'function\') {',
+    '    p.catch(function() { speakBrowser(cleanText, lang, speedMode); });',
+    '  }',
+    '}',
+    'function speakText(text, lang, speedOrRate) {',
+    '  var speedMode = (speedOrRate === \'slow\' || (typeof speedOrRate === \'number\' && speedOrRate < 0.85)) ? \'slow\' : \'normal\';',
+    '  var cleanText = String(lang || \'\').indexOf(\'ja\') === 0 ? stripFuriganaJs(text) : String(text || \'\').trim();',
+    '  if (!cleanText) return;',
+    '  if (!DATA.ttsEnabled) {',
+    '    speakBrowser(cleanText, lang, speedMode);',
+    '    return;',
+    '  }',
+    '  var cacheKey = lang + \'|\' + speedMode + \'|\' + cleanText;',
+    '  if (audioCache[cacheKey]) {',
+    '    playBase64Audio(audioCache[cacheKey], cleanText, lang, speedMode);',
+    '    return;',
+    '  }',
+    '  stopAllSpeech();',
+    '  google.script.run',
+    '    .withSuccessHandler(function(res) {',
+    '      if (res && !res.fallback && res.audioContent) {',
+    '        var uri = \'data:\' + (res.mimeType || \'audio/mpeg\') + \';base64,\' + res.audioContent;',
+    '        audioCache[cacheKey] = uri;',
+    '        playBase64Audio(uri, cleanText, lang, speedMode);',
+    '      } else {',
+    '        speakBrowser(cleanText, lang, speedMode);',
+    '      }',
+    '    })',
+    '    .withFailureHandler(function() {',
+    '      speakBrowser(cleanText, lang, speedMode);',
+    '    })',
+    '    .synthesizeSpeech(DATA.token, cleanText, lang, speedMode);',
+    '}'
+  ].join('\n');
+}
+
+function buildHistoryHtml_(logSheet, profile, token) {
+  const stats = getLearningStats_(logSheet, profile);
+  const records = getHistoryRecords_(logSheet, 120);
+  const baseUrl = getWebAppBaseUrl_();
+  const latestQuizUrl = baseUrl ? (baseUrl + '?token=' + encodeURIComponent(token)) : '';
+  const ttsEnabled = isCloudTtsEnabled_(profile);
+
+  const payloadJson = JSON.stringify({
+    token: token,
+    baseUrl: baseUrl,
+    latestQuizUrl: latestQuizUrl,
+    stats: stats,
+    ttsEnabled: ttsEnabled,
+    records: records
+  }).replace(/</g, '\\u003c');
+
+  const ttsScript = getClientTtsScript_();
+
+  const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>歷史與錯題回顧</title>
+  <style>
+    *, *::before, *::after { box-sizing: border-box; }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
+      background: #f4f6f8;
+      margin: 0;
+      padding: 12px 12px calc(28px + env(safe-area-inset-bottom));
+      color: #222;
+      -webkit-text-size-adjust: 100%;
+    }
+    .card {
+      max-width: 560px;
+      margin: 0 auto 14px;
+      background: #fff;
+      border-radius: 14px;
+      padding: 16px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+    }
+    .stats-bar {
+      max-width: 560px;
+      margin: 0 auto 12px;
+      background: #e8f0fe;
+      color: #1967d2;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .nav-link {
+      color: #1967d2;
+      text-decoration: none;
+      background: #fff;
+      border: 1px solid #c6dafc;
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .tab-row {
+      display: flex;
+      gap: 8px;
+      max-width: 560px;
+      margin: 0 auto 14px;
+    }
+    .tab-btn {
+      flex: 1;
+      min-height: 44px;
+      border-radius: 10px;
+      border: 2px solid #e0e0e0;
+      background: #fff;
+      color: #444;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .tab-btn.active {
+      border-color: #1a73e8;
+      background: #1a73e8;
+      color: #fff;
+    }
+    .meta-row {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      margin-bottom: 10px;
+      font-size: 13px;
+      color: #5f6368;
+      flex-wrap: wrap;
+    }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .badge-review { background: #fce8e6; color: #c5221f; }
+    .badge-pending { background: #fef7e0; color: #b06000; }
+    .badge-graded { background: #e8f0fe; color: #1967d2; }
+    .badge-mastered { background: #e6f4ea; color: #137333; }
+    .jp-line { font-size: 18px; font-weight: 700; line-height: 1.45; margin-bottom: 3px; }
+    .sub-line { font-size: 13px; color: #666; margin-bottom: 8px; line-height: 1.45; }
+    .en-line { font-size: 16px; font-weight: 700; line-height: 1.45; margin-bottom: 3px; }
+    .zh-line { font-size: 14px; color: #0d652d; margin: 6px 0 10px; line-height: 1.5; }
+    .tts-row { display: flex; gap: 8px; margin-top: 10px; flex-wrap: wrap; }
+    .tts-mini {
+      flex: 1;
+      min-width: 90px;
+      min-height: 40px;
+      border: 1px solid #dadce0;
+      border-radius: 10px;
+      background: #f8f9fa;
+      color: #222;
+      font-size: 14px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .tts-mini:active { transform: scale(0.98); }
+    .card-footer {
+      margin-top: 10px;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      color: #5f6368;
+    }
+    .quiz-link {
+      color: #1a73e8;
+      text-decoration: none;
+      font-weight: 700;
+      font-size: 13px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stats-bar">
+    <span id="stats-text"></span>
+    <a id="back-link" class="nav-link" target="_top" style="display:none;">返回最新測驗</a>
+  </div>
+  <div class="tab-row">
+    <button id="tab-review" class="tab-btn" onclick="setFilter('review')">需複習</button>
+    <button id="tab-all" class="tab-btn" onclick="setFilter('all')">全部</button>
+  </div>
+  <div id="list-container"></div>
+
+  <script>
+    var DATA = ${payloadJson};
+    ${ttsScript}
+
+    document.getElementById('stats-text').innerText =
+      '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
+
+    if (DATA.latestQuizUrl) {
+      var backEl = document.getElementById('back-link');
+      backEl.href = DATA.latestQuizUrl;
+      backEl.style.display = 'inline-block';
+    }
+
+    var reviewCount = 0;
+    for (var rc = 0; rc < DATA.records.length; rc++) {
+      if (DATA.records[rc].needsReview) reviewCount++;
+    }
+    document.getElementById('tab-review').innerText = '需複習（' + reviewCount + '）';
+    document.getElementById('tab-all').innerText = '全部（' + DATA.records.length + '）';
+
+    var currentFilter = reviewCount > 0 ? 'review' : 'all';
+
+    function setFilter(mode) {
+      currentFilter = mode;
+      document.getElementById('tab-review').className = 'tab-btn' + (mode === 'review' ? ' active' : '');
+      document.getElementById('tab-all').className = 'tab-btn' + (mode === 'all' ? ' active' : '');
+      renderList();
+    }
+
+    function createStatusBadge(rec) {
+      var span = document.createElement('span');
+      if (rec.status === 'Mastered') {
+        span.className = 'badge badge-mastered';
+        span.innerText = '已畢業';
+      } else if (rec.isCorrectLabel === '需複習') {
+        span.className = 'badge badge-review';
+        span.innerText = '需複習';
+      } else if (rec.status === 'Pending') {
+        span.className = 'badge badge-pending';
+        span.innerText = '待測驗';
+      } else if (rec.needsReview) {
+        span.className = 'badge badge-review';
+        span.innerText = '到期複習';
+      } else {
+        span.className = 'badge badge-graded';
+        span.innerText = '複習中';
+      }
+      return span;
+    }
+
+    function renderList() {
+      var container = document.getElementById('list-container');
+      container.innerHTML = '';
+      var shown = 0;
+
+      for (var i = 0; i < DATA.records.length; i++) {
+        var rec = DATA.records[i];
+        if (currentFilter === 'review' && !rec.needsReview) continue;
+        shown++;
+
+        var card = document.createElement('div');
+        card.className = 'card';
+
+        var meta = document.createElement('div');
+        meta.className = 'meta-row';
+        var leftMeta = document.createElement('span');
+        leftMeta.innerText = rec.date + (rec.topic ? ' ・ ' + rec.topic : '');
+        meta.appendChild(leftMeta);
+        meta.appendChild(createStatusBadge(rec));
+        card.appendChild(meta);
+
+        var jpEl = document.createElement('div');
+        jpEl.className = 'jp-line';
+        jpEl.innerText = stripFuriganaJs(rec.jpSentence);
+        card.appendChild(jpEl);
+
+        if (rec.jpReading) {
+          var jpReadEl = document.createElement('div');
+          jpReadEl.className = 'sub-line';
+          jpReadEl.innerText = rec.jpReading;
+          card.appendChild(jpReadEl);
+        }
+
+        var enEl = document.createElement('div');
+        enEl.className = 'en-line';
+        enEl.innerText = rec.enSentence;
+        card.appendChild(enEl);
+
+        if (rec.enIpa) {
+          var enIpaEl = document.createElement('div');
+          enIpaEl.className = 'sub-line';
+          enIpaEl.innerText = rec.enIpa;
+          card.appendChild(enIpaEl);
+        }
+
+        if (rec.zhMeaning) {
+          var zhEl = document.createElement('div');
+          zhEl.className = 'zh-line';
+          zhEl.innerText = '中文：' + rec.zhMeaning;
+          card.appendChild(zhEl);
+        }
+
+        var ttsRow = document.createElement('div');
+        ttsRow.className = 'tts-row';
+
+        (function(item) {
+          var btnJp = document.createElement('button');
+          btnJp.className = 'tts-mini';
+          btnJp.innerText = '日語正常';
+          btnJp.onclick = function() { speakText(item.jpSentence, 'ja-JP', 'normal'); };
+          ttsRow.appendChild(btnJp);
+
+          var btnJpSlow = document.createElement('button');
+          btnJpSlow.className = 'tts-mini';
+          btnJpSlow.innerText = '日語慢速';
+          btnJpSlow.onclick = function() { speakText(item.jpSentence, 'ja-JP', 'slow'); };
+          ttsRow.appendChild(btnJpSlow);
+
+          var btnEn = document.createElement('button');
+          btnEn.className = 'tts-mini';
+          btnEn.innerText = '朗讀英語';
+          btnEn.onclick = function() { speakText(item.enSentence, 'en-US', 'normal'); };
+          ttsRow.appendChild(btnEn);
+        })(rec);
+
+        card.appendChild(ttsRow);
+
+        var footer = document.createElement('div');
+        footer.className = 'card-footer';
+        var infoSpan = document.createElement('span');
+        infoSpan.innerText = rec.status === 'Mastered'
+          ? '已畢業（累計複習 ' + rec.reviewCount + ' 次）'
+          : ('下次複習：' + (rec.nextReviewDate || '未排程') + '（累計 ' + rec.reviewCount + ' 次）');
+        footer.appendChild(infoSpan);
+
+        if (DATA.baseUrl) {
+          var qLink = document.createElement('a');
+          qLink.className = 'quiz-link';
+          qLink.target = '_top';
+          qLink.href = DATA.baseUrl + '?row=' + rec.rowIndex + '&token=' + encodeURIComponent(DATA.token);
+          qLink.innerText = rec.status === 'Pending' ? '前往作答' : '檢視紀錄';
+          footer.appendChild(qLink);
+        }
+
+        card.appendChild(footer);
+        container.appendChild(card);
+      }
+
+      if (shown === 0) {
+        var emptyCard = document.createElement('div');
+        emptyCard.className = 'card';
+        emptyCard.style.textAlign = 'center';
+        emptyCard.style.color = '#5f6368';
+        emptyCard.innerText = currentFilter === 'review' ? '太棒了！目前沒有待複習的句子。' : '尚無學習紀錄。';
+        container.appendChild(emptyCard);
+      }
+    }
+
+    setFilter(currentFilter);
+  </script>
+</body>
+</html>`;
+
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('歷史與錯題回顧')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0');
+}
+
+// 2. 手機專用大按鈕作答網頁（支援 ?view=history 歷史回顧頁）
+function doGet(e) {
+  const token = getWebAppToken_();
+  if (!e || e.parameter.token !== token) {
+    return HtmlService.createHtmlOutput('<h3>無效的存取連結</h3>');
+  }
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName('Daily_Log');
+  const profileSheet = ss.getSheetByName('User_Profile');
+  const topicsSheet = ss.getSheetByName('Topics');
+  const profile = getProfileMap_(profileSheet);
+
+  if (e.parameter.view === 'history') {
+    return buildHistoryHtml_(logSheet, profile, token);
+  }
+
+  const lastRow = logSheet.getLastRow();
+  if (lastRow < 2) {
+    return HtmlService.createHtmlOutput('<h3>目前尚無測驗紀錄，請先產生每日一句。</h3>')
+      .setTitle('今晚小測驗')
+      .addMetaTag('viewport', 'width=device-width, initial-scale=1.0');
+  }
+
+  const requestedRow = Number(e.parameter.row) || lastRow;
+  const rowIndex = (requestedRow >= 2 && requestedRow <= lastRow) ? requestedRow : lastRow;
+  const rowData = logSheet.getRange(rowIndex, 1, 1, 14).getValues()[0];
+  const quizObj = JSON.parse(rowData[8]);
+  const status = String(rowData[13] || '');
+  const alreadyGraded = (status === 'Graded' || status === 'Mastered');
+
+  const topicsData = topicsSheet.getDataRange().getValues();
+  const topicList = [];
+  for (let i = 1; i < topicsData.length; i++) {
+    if (topicsData[i][1]) topicList.push(topicsData[i][1]);
+  }
+
+  const stats = getLearningStats_(logSheet, profile);
+  const baseUrl = getWebAppBaseUrl_();
+  const historyUrl = baseUrl ? (baseUrl + '?view=history&token=' + encodeURIComponent(token)) : '';
+  const ttsEnabled = isCloudTtsEnabled_(profile);
+
+  const payloadJson = JSON.stringify({
+    token: token,
+    rowIndex: rowIndex,
+    topic: rowData[1],
+    jpSentence: rowData[4],
+    jpReading: rowData[5],
+    enSentence: rowData[6],
+    enIpa: rowData[7],
+    alreadyGraded: alreadyGraded,
+    savedAnswer: rowData[9] || '',
+    quizObj: quizObj,
+    studyNotes: quizObj.study_notes || null,
+    topics: topicList,
+    currentTopic: profile['Current_Topic'].value,
+    stats: stats,
+    historyUrl: historyUrl,
+    ttsEnabled: ttsEnabled
+  }).replace(/</g, '\\u003c');
+
+  const ttsScript = getClientTtsScript_();
+
+  const html = `<!DOCTYPE html>
+<html>
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>今晚小測驗</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
+      background: #f4f6f8;
+      margin: 0;
+      padding: 12px 12px calc(28px + env(safe-area-inset-bottom));
+      color: #222;
+      -webkit-text-size-adjust: 100%;
+    }
+    .stats-bar {
+      max-width: 560px;
+      margin: 0 auto 12px;
+      background: #e8f0fe;
+      color: #1967d2;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .nav-link {
+      color: #1967d2;
+      text-decoration: none;
+      background: #fff;
+      border: 1px solid #c6dafc;
+      border-radius: 8px;
+      padding: 5px 10px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .card {
+      max-width: 560px;
+      margin: 0 auto 14px;
+      background: #fff;
+      border-radius: 14px;
+      padding: 18px 16px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+    }
+    h2 {
+      margin: 0 0 6px;
+      color: #1a73e8;
+      font-size: 21px;
+    }
+    .q-title {
+      font-weight: 700;
+      margin-bottom: 14px;
+      font-size: 17px;
+      line-height: 1.55;
+    }
+    .opt-btn {
+      display: block;
+      width: 100%;
+      min-height: 52px;
+      text-align: left;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+      border: 2px solid #e0e0e0;
+      border-radius: 12px;
+      background: #fff;
+      color: #222;
+      font-size: 16px;
+      line-height: 1.45;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    .opt-btn:last-child {
+      margin-bottom: 0;
+    }
+    .opt-btn:active {
+      transform: scale(0.985);
+    }
+    .opt-btn.selected {
+      border-color: #1a73e8;
+      background: #e8f0fe;
+      font-weight: 700;
+      color: #1967d2;
+    }
+    .tts-row {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 16px;
+    }
+    .tts-btn {
+      flex: 1;
+      min-height: 48px;
+      margin: 0;
+      padding: 12px 10px;
+      text-align: center;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    select {
+      width: 100%;
+      min-height: 48px;
+      padding: 12px;
+      border-radius: 10px;
+      border: 1px solid #ccc;
+      font-size: 16px;
+      background: #fff;
+      color: #222;
+    }
+    .submit-btn {
+      width: 100%;
+      min-height: 56px;
+      padding: 16px;
+      background: #1a73e8;
+      color: #fff;
+      border: none;
+      border-radius: 12px;
+      font-size: 18px;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .submit-btn:active {
+      transform: scale(0.99);
+    }
+    .submit-btn:disabled {
+      background: #9aa0a6;
+    }
+    .res-box {
+      padding: 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 15px;
+      line-height: 1.6;
+    }
+    .ok {
+      background: #e6f4ea;
+      border-left: 4px solid #137333;
+    }
+    .bad {
+      background: #fce8e6;
+      border-left: 4px solid #c5221f;
+    }
+    .review-details summary {
+      font-size: 16px;
+      font-weight: 700;
+      color: #1a73e8;
+      cursor: pointer;
+      padding: 4px 0;
+    }
+    .review-body {
+      margin-top: 12px;
+      padding-top: 12px;
+      border-top: 1px solid #eee;
+      font-size: 15px;
+      line-height: 1.65;
+    }
+    .review-label {
+      font-weight: 700;
+      color: #1967d2;
+      margin-top: 10px;
+      margin-bottom: 4px;
+    }
+    .review-vocab-list {
+      margin: 6px 0 0;
+      padding-left: 20px;
+    }
+    .review-vocab-list li {
+      margin-bottom: 6px;
+    }
+  </style>
+</head>
+<body>
+  <div class="stats-bar">
+    <span id="stats-text"></span>
+    <a id="history-link" class="nav-link" target="_top" style="display:none;">歷史回顧</a>
+  </div>
+  <div class="card">
+    <h2 id="header">今晚小測驗</h2>
+    <div id="sub" style="color:#666;font-size:15px;"></div>
+  </div>
+  <div class="card">
+    <div id="jp-display" style="font-size:20px;font-weight:700;margin-bottom:4px;line-height:1.45;"></div>
+    <div id="jp-read-display" style="font-size:14px;color:#666;margin-bottom:12px;"></div>
+    <div class="tts-row">
+      <button class="opt-btn tts-btn" onclick="speakText(DATA.jpSentence, 'ja-JP', 'normal')">&#128266; 日語正常</button>
+      <button class="opt-btn tts-btn" onclick="speakText(DATA.jpSentence, 'ja-JP', 'slow')">&#128034; 日語慢速</button>
+    </div>
+    <div id="en-display" style="font-size:18px;font-weight:700;margin-bottom:4px;line-height:1.45;"></div>
+    <div id="en-ipa-display" style="font-size:14px;color:#666;margin-bottom:12px;"></div>
+    <button class="opt-btn tts-btn" style="width:100%;" onclick="speakText(DATA.enSentence, 'en-US', 'normal')">&#128266; 朗讀英語</button>
+  </div>
+  <div id="quiz-container"></div>
+  <div class="card" id="topic-card">
+    <div class="q-title">明天想切換其他主題嗎？（可選）</div>
+    <select id="topic-select"><option value="">維持目前主題</option></select>
+  </div>
+  <div class="card" id="submit-card">
+    <button class="submit-btn" id="submit-btn" onclick="submitAnswers()">送出批改</button>
+  </div>
+  <div id="result-container"></div>
+  <div id="review-container"></div>
+
+  <script>
+    const DATA = ${payloadJson};
+    const answers = {};
+    const questions = [
+      { key: 'q1', label: '題目 1（日文）', data: DATA.quizObj.q1 },
+      { key: 'q2', label: '題目 2（英文）', data: DATA.quizObj.q2 }
+    ];
+    if (DATA.quizObj.q_vocab) questions.push({ key: 'q_vocab', label: '題目 3（雙語單字）', data: DATA.quizObj.q_vocab });
+    if (DATA.quizObj.q3) questions.push({ key: 'q3', label: '複習題（舊句回顧）', data: DATA.quizObj.q3 });
+    if (Array.isArray(DATA.quizObj.sunday_review)) {
+      DATA.quizObj.sunday_review.forEach((sq, idx) => {
+        const typeTag = sq.type ? '（' + sq.type + '）' : '';
+        questions.push({ key: 'sr_' + idx, label: '週六總複習 ' + (idx + 1) + typeTag, data: sq });
+      });
+    }
+
+    ${ttsScript}
+
+    document.getElementById('stats-text').innerText =
+      '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
+    if (DATA.historyUrl) {
+      const hLink = document.getElementById('history-link');
+      hLink.href = DATA.historyUrl;
+      hLink.style.display = 'inline-block';
+    }
+
+    document.getElementById('sub').innerText = '主題：' + DATA.topic;
+    document.getElementById('jp-display').innerText = stripFuriganaJs(DATA.jpSentence);
+    document.getElementById('jp-read-display').innerText = DATA.jpReading;
+    document.getElementById('en-display').innerText = DATA.enSentence;
+    document.getElementById('en-ipa-display').innerText = DATA.enIpa;
+
+    function renderReviewDetails(studyNotes) {
+      const wrap = document.getElementById('review-container');
+      wrap.innerHTML = '';
+      const card = document.createElement('div');
+      card.className = 'card';
+
+      const details = document.createElement('details');
+      details.className = 'review-details';
+
+      const summary = document.createElement('summary');
+      summary.innerText = '展開今日重點回顧（中文翻譯・語感對照・核心單字）';
+      details.appendChild(summary);
+
+      const body = document.createElement('div');
+      body.className = 'review-body';
+
+      const hasNotes = studyNotes && (studyNotes.zh_meaning || studyNotes.aa_bb_note || (Array.isArray(studyNotes.vocab) && studyNotes.vocab.length > 0));
+      if (hasNotes) {
+        if (studyNotes.zh_meaning) {
+          const zhLabel = document.createElement('div');
+          zhLabel.className = 'review-label';
+          zhLabel.innerText = '中文翻譯';
+          body.appendChild(zhLabel);
+          const zhText = document.createElement('div');
+          zhText.innerText = studyNotes.zh_meaning;
+          body.appendChild(zhText);
+        }
+        if (studyNotes.aa_bb_note) {
+          const aaLabel = document.createElement('div');
+          aaLabel.className = 'review-label';
+          aaLabel.innerText = '雙語語感對照（AA ＝ BB）';
+          body.appendChild(aaLabel);
+          const aaText = document.createElement('div');
+          aaText.innerText = studyNotes.aa_bb_note;
+          body.appendChild(aaText);
+        }
+        if (Array.isArray(studyNotes.vocab) && studyNotes.vocab.length > 0) {
+          const vLabel = document.createElement('div');
+          vLabel.className = 'review-label';
+          vLabel.innerText = '核心單字';
+          body.appendChild(vLabel);
+          const ul = document.createElement('ul');
+          ul.className = 'review-vocab-list';
+          for (let vi = 0; vi < studyNotes.vocab.length; vi++) {
+            const v = studyNotes.vocab[vi];
+            const li = document.createElement('li');
+            li.innerText = (v.jp || '') + (v.jp_reading ? '（' + v.jp_reading + '）' : '') +
+              ' / ' + (v.en || '') + (v.en_ipa ? ' ' + v.en_ipa : '') + ' — ' + (v.zh || '');
+            ul.appendChild(li);
+          }
+          body.appendChild(ul);
+        }
+      } else {
+        const fallbackNote = document.createElement('div');
+        fallbackNote.style.color = '#5f6368';
+        fallbackNote.innerText = '此筆為舊版紀錄，僅保留上方英日文例句與讀音；新版每日一句將自動附帶中文翻譯、語感對照與核心單字。';
+        body.appendChild(fallbackNote);
+      }
+
+      details.appendChild(body);
+      card.appendChild(details);
+      wrap.appendChild(card);
+    }
+
+    function updateProgress() {
+      const done = Object.keys(answers).length;
+      const btn = document.getElementById('submit-btn');
+      if (!btn.disabled) {
+        btn.innerText = '送出批改（已完成 ' + done + ' / ' + questions.length + ' 題）';
+      }
+    }
+
+    const sel = document.getElementById('topic-select');
+    DATA.topics.forEach(t => {
+      if (t !== DATA.currentTopic) {
+        const opt = document.createElement('option');
+        opt.value = t; opt.text = '切換為：' + t;
+        sel.appendChild(opt);
+      }
+    });
+
+    if (DATA.alreadyGraded) {
+      document.getElementById('quiz-container').style.display = 'none';
+      document.getElementById('topic-card').style.display = 'none';
+      document.getElementById('submit-card').style.display = 'none';
+      const doneCard = document.createElement('div');
+      doneCard.className = 'card';
+      const doneBox = document.createElement('div');
+      doneBox.className = 'res-box ok';
+      const title = document.createElement('b');
+      title.innerText = '此份測驗已完成批改';
+      doneBox.appendChild(title);
+      doneBox.appendChild(document.createElement('br'));
+      const desc = document.createElement('span');
+      desc.innerText = '上方句子與語音朗讀仍可隨時點選複習。' + (DATA.savedAnswer ? '（作答紀錄：' + DATA.savedAnswer + '）' : '');
+      doneBox.appendChild(desc);
+      doneCard.appendChild(doneBox);
+      document.getElementById('result-container').appendChild(doneCard);
+      renderReviewDetails(DATA.studyNotes);
+    } else {
+      const container = document.getElementById('quiz-container');
+      questions.forEach(q => {
+        const card = document.createElement('div');
+        card.className = 'card';
+        const titleEl = document.createElement('div');
+        titleEl.className = 'q-title';
+        titleEl.appendChild(document.createTextNode(q.label));
+        titleEl.appendChild(document.createElement('br'));
+        titleEl.appendChild(document.createTextNode(q.data.question));
+        card.appendChild(titleEl);
+        q.data.options.forEach(optText => {
+          const letter = optText.trim().charAt(0).toUpperCase();
+          const btn = document.createElement('button');
+          btn.className = 'opt-btn';
+          btn.innerText = optText;
+          btn.onclick = () => {
+            answers[q.key] = letter;
+            card.querySelectorAll('.opt-btn').forEach(b => b.classList.remove('selected'));
+            btn.classList.add('selected');
+            updateProgress();
+          };
+          card.appendChild(btn);
+        });
+        container.appendChild(card);
+      });
+      updateProgress();
+    }
+
+    function submitAnswers() {
+      for (const q of questions) {
+        if (!answers[q.key]) { alert('請先完成「' + q.label + '」喔！'); return; }
+      }
+      const btn = document.getElementById('submit-btn');
+      btn.disabled = true;
+      btn.innerText = '批改儲存中...';
+
+      google.script.run
+        .withSuccessHandler(res => {
+          document.getElementById('quiz-container').style.display = 'none';
+          document.getElementById('topic-card').style.display = 'none';
+          document.getElementById('submit-card').style.display = 'none';
+          document.getElementById('result-container').innerHTML = res.html;
+          renderReviewDetails((res && res.studyNotes) ? res.studyNotes : DATA.studyNotes);
+        })
+        .withFailureHandler(err => {
+          alert('發生錯誤：' + err.message);
+          btn.disabled = false;
+          updateProgress();
+        })
+        .submitQuiz({
+          token: DATA.token,
+          rowIndex: DATA.rowIndex,
+          answers: answers,
+          newTopic: sel.value
+        });
+    }
+  </script>
+</body>
+</html>`;
+  return HtmlService.createHtmlOutput(html)
+    .setTitle('今晚小測驗')
+    .addMetaTag('viewport', 'width=device-width, initial-scale=1.0');
+}
+
+
+
+// 間隔重複梯度：新句 3 天 -> 7 -> 14 -> 30 -> Mastered（答錯重設 1 天）
+function getNextReviewPlan_(currentCount, isCorrect) {
+  if (!isCorrect) {
+    return { nextCount: 0, days: 1, status: 'Graded', label: '1 天後重測' };
+  }
+  const c = Number(currentCount || 0);
+  if (c <= 0) return { nextCount: 1, days: 7, status: 'Graded', label: '7 天後複習' };
+  if (c === 1) return { nextCount: 2, days: 14, status: 'Graded', label: '14 天後複習' };
+  if (c === 2) return { nextCount: 3, days: 30, status: 'Graded', label: '30 天後複習' };
+  return { nextCount: c + 1, days: 0, status: 'Mastered', label: '已畢業（Mastered）' };
+}
+
+// 3. 接收手機網頁作答、即時批改並更新試算表
+function submitQuiz(payload) {
+  if (!payload || payload.token !== getWebAppToken_()) throw new Error('驗證失敗');
+
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const logSheet = ss.getSheetByName('Daily_Log');
+  const profileSheet = ss.getSheetByName('User_Profile');
+  const profile = getProfileMap_(profileSheet);
+
+  const currentStatus = String(logSheet.getRange(payload.rowIndex, 14).getValue() || '');
+  const quizObj = JSON.parse(logSheet.getRange(payload.rowIndex, 9).getValue());
+  const studyNotes = quizObj.study_notes || null;
+  if (currentStatus === 'Graded' || currentStatus === 'Mastered') {
+    return {
+      html: '<div class="card"><div class="res-box ok"><b>此份測驗已完成批改</b><br>系統已略過重複送出，不會影響連續答對天數與複習紀錄。</div></div>',
+      studyNotes: studyNotes
+    };
+  }
+
+  const checks = [
+    { key: 'q1', label: '題目 1（日文）', q: quizObj.q1 },
+    { key: 'q2', label: '題目 2（英文）', q: quizObj.q2 }
+  ];
+  if (quizObj.q_vocab) checks.push({ key: 'q_vocab', label: '題目 3（雙語單字）', q: quizObj.q_vocab });
+  if (quizObj.q3) checks.push({ key: 'q3', label: '複習題（舊句回顧）', q: quizObj.q3 });
+  if (Array.isArray(quizObj.sunday_review)) {
+    quizObj.sunday_review.forEach((sq, idx) => {
+      const typeTag = sq.type ? '（' + sq.type + '）' : '';
+      checks.push({ key: 'sr_' + idx, label: '週六總複習 ' + (idx + 1) + typeTag, q: sq });
+    });
+  }
+
+  let allCorrect = true;
+  let todayAllCorrect = true;
+  let q3Result = null;
+  let html = '<div class="card"><h2>批改結果</h2>';
+  const ansSummary = [];
+
+  checks.forEach(item => {
+    const userAns = (payload.answers[item.key] || '').toUpperCase();
+    const correctAns = (item.q.answer || '').trim().charAt(0).toUpperCase();
+    const isOk = userAns === correctAns;
+    if (!isOk) allCorrect = false;
+    if (item.key === 'q3') {
+      q3Result = isOk;
+    } else if (!isOk) {
+      todayAllCorrect = false;
+    }
+    ansSummary.push(item.key + ':' + userAns + '(' + (isOk ? 'O' : 'X') + ')');
+
+    html += '<div class="res-box ' + (isOk ? 'ok' : 'bad') + '">' +
+      '<b>' + escapeHtml_(item.label) + '：' + (isOk ? '答對了！' : ('答錯囉（正確答案：' + escapeHtml_(correctAns) + '）')) + '</b><br>' +
+      '你的選擇：' + escapeHtml_(userAns) + '<br>' +
+      '解析：' + escapeHtml_(item.q.explanation) +
+      '</div>';
+  });
+
+  const currentReviewCount = Number(logSheet.getRange(payload.rowIndex, 13).getValue() || 0);
+  const todayPlan = getNextReviewPlan_(currentReviewCount, todayAllCorrect);
+  let todayNextStr = '';
+  if (todayPlan.status !== 'Mastered') {
+    const nextDate = new Date();
+    nextDate.setDate(nextDate.getDate() + todayPlan.days);
+    todayNextStr = Utilities.formatDate(nextDate, 'Asia/Taipei', 'yyyy-MM-dd');
+  }
+  logSheet.getRange(payload.rowIndex, 10).setValue(ansSummary.join(', '));
+  logSheet.getRange(payload.rowIndex, 11).setValue(allCorrect ? '正確' : '需複習');
+  logSheet.getRange(payload.rowIndex, 12).setValue(todayNextStr);
+  logSheet.getRange(payload.rowIndex, 13).setValue(todayPlan.nextCount);
+  logSheet.getRange(payload.rowIndex, 14).setValue(todayPlan.status);
+  html += '<div class="res-box ' + (todayAllCorrect ? 'ok' : 'bad') + '">今日句子下次排程：<b>' + escapeHtml_(todayPlan.label) + '</b></div>';
+
+  const q3Row = Number(quizObj.q3_source_row || 0);
+  if (q3Row > 1 && q3Row !== Number(payload.rowIndex) && q3Result !== null) {
+    const oldStatus = String(logSheet.getRange(q3Row, 14).getValue() || '');
+    if (oldStatus !== 'Mastered') {
+      const oldCount = Number(logSheet.getRange(q3Row, 13).getValue() || 0);
+      const oldPlan = getNextReviewPlan_(oldCount, q3Result);
+      let oldNextStr = '';
+      if (oldPlan.status !== 'Mastered') {
+        const oldNextDate = new Date();
+        oldNextDate.setDate(oldNextDate.getDate() + oldPlan.days);
+        oldNextStr = Utilities.formatDate(oldNextDate, 'Asia/Taipei', 'yyyy-MM-dd');
+      }
+      logSheet.getRange(q3Row, 12).setValue(oldNextStr);
+      logSheet.getRange(q3Row, 13).setValue(oldPlan.nextCount);
+      logSheet.getRange(q3Row, 14).setValue(oldPlan.status);
+      html += '<div class="res-box ' + (q3Result ? 'ok' : 'bad') + '">舊句複習進度已更新：<b>' + escapeHtml_(oldPlan.label) + '</b></div>';
+    }
+  }
+
+  let streak = Number(profile['Consecutive_Correct'].value || 0);
+  streak = allCorrect ? streak + 1 : 0;
+  if (streak >= 5) {
+    streak = 0;
+    html += '<div class="res-box ok"><b>恭喜你連續 5 天全對！</b>建議明天到試算表將難度調高一級！</div>';
+  }
+  profileSheet.getRange(profile['Consecutive_Correct'].row, 2).setValue(streak);
+
+  if (payload.newTopic) {
+    profileSheet.getRange(profile['Current_Topic'].row, 2).setValue(payload.newTopic);
+    html += '<div class="res-box ok">已將明天的主題切換為：<b>' + escapeHtml_(payload.newTopic) + '</b></div>';
+  }
+
+  html += '</div>';
+  return { html: html, studyNotes: studyNotes };
+}
+
+

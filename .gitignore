@@ -1,0 +1,28 @@
+# 環境變數與機密憑證
+.env
+.env.*
+*.pem
+*.key
+*credentials*.json
+*secret*.json
+service-account*.json
+
+# clasp 本機憑證與專案綁定（含私人 scriptId）
+.clasprc.json
+.clasp.json
+.claspignore
+
+# 個人維護筆記、規格與本機同步檔（不公開於 GitHub）
+SPEC.md
+TODO.md
+AGENTS.md
+程式碼.js
+
+# 套件與本地測試暫存檔
+node_modules/
+*.log
+*.tmp
+local-test/
+tmp/
+.DS_Store
+Thumbs.db

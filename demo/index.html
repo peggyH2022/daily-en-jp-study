@@ -1,0 +1,897 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>英日文每日一句｜免費互動體驗版</title>
+  <style>
+    *, *::before, *::after {
+      box-sizing: border-box;
+    }
+    body {
+      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", "Microsoft JhengHei", sans-serif;
+      background: #f4f6f8;
+      margin: 0;
+      padding: 12px 12px calc(32px + env(safe-area-inset-bottom));
+      color: #222;
+      -webkit-text-size-adjust: 100%;
+    }
+    .stats-bar {
+      max-width: 560px;
+      margin: 0 auto 12px;
+      background: #e8f0fe;
+      color: #1967d2;
+      border-radius: 12px;
+      padding: 10px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      gap: 8px;
+      flex-wrap: wrap;
+    }
+    .demo-pill {
+      background: #1a73e8;
+      color: #fff;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+    }
+    .card {
+      max-width: 560px;
+      margin: 0 auto 14px;
+      background: #fff;
+      border-radius: 14px;
+      padding: 18px 16px;
+      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
+    }
+    h1 {
+      margin: 0 0 6px;
+      color: #1a73e8;
+      font-size: 21px;
+      line-height: 1.35;
+    }
+    h2 {
+      margin: 0 0 10px;
+      color: #1a73e8;
+      font-size: 19px;
+    }
+    .subtitle {
+      color: #5f6368;
+      font-size: 14px;
+      line-height: 1.5;
+      margin: 0;
+    }
+    .lesson-tabs {
+      display: flex;
+      gap: 8px;
+      margin-top: 14px;
+    }
+    .lesson-tab {
+      flex: 1;
+      min-height: 44px;
+      padding: 8px 6px;
+      border-radius: 10px;
+      border: 2px solid #e0e0e0;
+      background: #fff;
+      color: #444;
+      font-size: 13px;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .lesson-tab.active {
+      border-color: #1a73e8;
+      background: #e8f0fe;
+      color: #1967d2;
+    }
+    .lang-tag {
+      display: inline-block;
+      padding: 2px 6px;
+      border-radius: 4px;
+      font-size: 11px;
+      font-weight: 700;
+      margin-right: 6px;
+      vertical-align: middle;
+    }
+    .tag-jp {
+      background: #e8f0fe;
+      color: #1967d2;
+    }
+    .tag-en {
+      background: #e6f4ea;
+      color: #137333;
+    }
+    .sentence-jp {
+      font-size: 20px;
+      font-weight: 700;
+      line-height: 1.45;
+      margin: 0 0 4px;
+    }
+    .sentence-en {
+      font-size: 18px;
+      font-weight: 700;
+      line-height: 1.45;
+      margin: 0 0 4px;
+    }
+    .phonetic {
+      font-size: 14px;
+      color: #5f6368;
+      margin: 0 0 12px;
+      line-height: 1.5;
+    }
+    .zh-meaning {
+      margin: 12px 0 0;
+      padding: 10px 12px;
+      background: #f8f9fa;
+      border-radius: 10px;
+      border-left: 4px solid #137333;
+      font-size: 15px;
+      color: #0d652d;
+      line-height: 1.55;
+    }
+    .q-title {
+      font-weight: 700;
+      margin-bottom: 14px;
+      font-size: 17px;
+      line-height: 1.55;
+    }
+    .opt-btn {
+      display: block;
+      width: 100%;
+      min-height: 52px;
+      text-align: left;
+      padding: 14px 16px;
+      margin-bottom: 12px;
+      border: 2px solid #e0e0e0;
+      border-radius: 12px;
+      background: #fff;
+      color: #222;
+      font-size: 16px;
+      line-height: 1.45;
+      cursor: pointer;
+      transition: transform 0.08s ease, background 0.15s ease, border-color 0.15s ease;
+      -webkit-tap-highlight-color: transparent;
+      user-select: none;
+    }
+    .opt-btn:last-child {
+      margin-bottom: 0;
+    }
+    .opt-btn:active {
+      transform: scale(0.985);
+    }
+    .opt-btn.selected {
+      border-color: #1a73e8;
+      background: #e8f0fe;
+      font-weight: 700;
+      color: #1967d2;
+    }
+    .tts-row {
+      display: flex;
+      gap: 10px;
+      margin-bottom: 14px;
+    }
+    .tts-btn {
+      flex: 1;
+      min-height: 46px;
+      margin: 0;
+      padding: 10px 8px;
+      text-align: center;
+      font-size: 15px;
+      font-weight: 600;
+    }
+    .submit-btn {
+      width: 100%;
+      min-height: 54px;
+      padding: 15px;
+      background: #1a73e8;
+      color: #fff;
+      border: none;
+      border-radius: 12px;
+      font-size: 17px;
+      font-weight: 700;
+      cursor: pointer;
+      -webkit-tap-highlight-color: transparent;
+    }
+    .submit-btn:active {
+      transform: scale(0.99);
+    }
+    .secondary-btn {
+      width: 100%;
+      min-height: 46px;
+      margin-top: 10px;
+      padding: 12px;
+      background: #f1f3f4;
+      color: #3c4043;
+      border: none;
+      border-radius: 10px;
+      font-size: 15px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+    .res-box {
+      padding: 14px;
+      border-radius: 10px;
+      margin-bottom: 12px;
+      font-size: 15px;
+      line-height: 1.6;
+    }
+    .ok {
+      background: #e6f4ea;
+      border-left: 4px solid #137333;
+    }
+    .bad {
+      background: #fce8e6;
+      border-left: 4px solid #c5221f;
+    }
+    .info-box {
+      background: #e8f0fe;
+      border-left: 4px solid #1967d2;
+      padding: 12px 14px;
+      border-radius: 10px;
+      font-size: 14px;
+      line-height: 1.6;
+      color: #174ea6;
+      margin-top: 10px;
+    }
+    .sr-steps {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      align-items: center;
+      margin-top: 8px;
+      font-size: 13px;
+      font-weight: 700;
+    }
+    .sr-chip {
+      background: #fff;
+      color: #1967d2;
+      border: 1px solid #c6dafc;
+      padding: 4px 8px;
+      border-radius: 999px;
+    }
+    .sr-chip.mastered {
+      background: #137333;
+      color: #fff;
+      border-color: #137333;
+    }
+    .review-details summary {
+      font-size: 16px;
+      font-weight: 700;
+      color: #1a73e8;
+      cursor: pointer;
+      padding: 4px 0;
+    }
+    .review-body {
+      margin-top: 10px;
+      padding-top: 10px;
+      border-top: 1px solid #eee;
+      font-size: 15px;
+      line-height: 1.65;
+    }
+    .review-label {
+      font-weight: 700;
+      color: #1967d2;
+      margin-top: 10px;
+      margin-bottom: 4px;
+    }
+    .review-vocab-list {
+      margin: 6px 0 0;
+      padding-left: 20px;
+    }
+    .review-vocab-list li {
+      margin-bottom: 6px;
+    }
+    .cta-card {
+      background: linear-gradient(135deg, #1a73e8 0%, #1557b0 100%);
+      color: #fff;
+      text-align: center;
+    }
+    .cta-card h2 {
+      color: #fff;
+      margin-bottom: 8px;
+    }
+    .cta-card p {
+      margin: 0 0 16px;
+      font-size: 14px;
+      line-height: 1.6;
+      opacity: 0.95;
+    }
+    .cta-btn {
+      display: block;
+      width: 100%;
+      padding: 15px 16px;
+      background: #fff;
+      color: #1a73e8;
+      text-decoration: none;
+      border-radius: 12px;
+      font-size: 16px;
+      font-weight: 700;
+      box-shadow: 0 4px 12px rgba(0, 0, 0, 0.15);
+    }
+    .cta-btn:active {
+      transform: scale(0.99);
+    }
+    .cta-note {
+      margin-top: 10px;
+      font-size: 12px;
+      opacity: 0.88;
+    }
+  </style>
+</head>
+<body>
+  <div class="stats-bar">
+    <span id="stats-text">已體驗 0 / 3 句 ｜ 免費免設定體驗版</span>
+    <span class="demo-pill">DEMO</span>
+  </div>
+
+  <div class="card">
+    <h1>英日文每日一句學習系統</h1>
+    <p class="subtitle">每天 3 分鐘，結合情境例句、語音跟讀與間隔重複測驗。下方內建 3 句原創範例，免登入即可直接試玩！</p>
+    <div class="lesson-tabs" id="lesson-tabs"></div>
+  </div>
+
+  <div class="card">
+    <div id="lesson-topic" style="font-size:13px;font-weight:700;color:#5f6368;margin-bottom:10px;"></div>
+    <p class="sentence-jp"><span class="lang-tag tag-jp">JP</span><span id="jp-display"></span></p>
+    <p class="phonetic" id="jp-read-display"></p>
+    <div class="tts-row">
+      <button type="button" class="opt-btn tts-btn" onclick="speakCurrent('ja-JP', 1.0)">&#128266; 日語正常</button>
+      <button type="button" class="opt-btn tts-btn" onclick="speakCurrent('ja-JP', 0.5)">&#128034; 日語慢速</button>
+    </div>
+
+    <p class="sentence-en"><span class="lang-tag tag-en">EN</span><span id="en-display"></span></p>
+    <p class="phonetic" id="en-ipa-display"></p>
+    <button type="button" class="opt-btn tts-btn" style="width:100%;" onclick="speakCurrent('en-US', 0.95)">&#128266; 朗讀英語</button>
+
+    <div class="zh-meaning" id="zh-display"></div>
+  </div>
+
+  <div id="quiz-container"></div>
+
+  <div class="card" id="submit-card">
+    <button type="button" class="submit-btn" id="submit-btn" onclick="gradeCurrentLesson()">送出批改</button>
+  </div>
+
+  <div id="result-container"></div>
+  <div id="review-container"></div>
+
+  <div class="card cta-card">
+    <h2>想要每晚自動收到專屬每日一句？</h2>
+    <p>只要 5 分鐘複製 Google 試算表範本並貼上免費 Gemini API 金鑰，免寫程式、免綁信用卡即可擁有自己的英日文家教。</p>
+    <a id="cta-copy-btn" class="cta-btn" href="https://docs.google.com/spreadsheets/d/1t0LMpaoBMeCqpnbpN3BUJn3nAz_yWQs1mAHfnPX6oN8/copy" target="_blank" rel="noopener noreferrer">建立我自己的免費每日一句（Google 試算表範本）</a>
+    <div class="cta-note">零讀取 Gmail 權限・資料完全存放在你自己的 Google 試算表</div>
+  </div>
+
+  <script>
+    var DEMO_LESSONS = [
+      {
+        id: 'l1',
+        tabLabel: '範例 1：車站轉乘',
+        topic: '主題：日本旅遊與交通（車站問路）',
+        jpSentence: 'すみません、新幹線に乗り換えるにはどの改札を出ればいいですか？',
+        jpReading: 'すみません、新幹線(しんかんせん)に乗(の)り換(か)えるにはどの改札(かいさつ)を出(で)ればいいですか？',
+        enSentence: 'Excuse me, which ticket gate should I exit to transfer to the Shinkansen?',
+        enIpa: '/ɪkˈskjuːz miː, wɪtʃ ˈtɪkɪt ɡeɪt ʃʊd aɪ ˈɛɡzɪt tə ˈtrænsfɜːr tə ðə ʃɪnˈkɑːnsɛn/',
+        zhMeaning: '不好意思，請問要轉乘新幹線的話，應該從哪一個剪票口出去呢？',
+        aaBbNote: '【日文 ～には（為了……的目的）】＝【英文 to + 原形動詞】；【日文 どの改札を出ればいいですか（出哪個剪票口才好）】＝【英文 which ticket gate should I exit】。',
+        vocab: [
+          { jp: '乗り換える', jp_reading: 'のりかえる', en: 'transfer', en_ipa: '/ˈtrænsfɜːr/', zh: '轉乘、換車' },
+          { jp: '改札', jp_reading: 'かいさつ', en: 'ticket gate', en_ipa: '/ˈtɪkɪt ɡeɪt/', zh: '剪票口、閘門' },
+          { jp: '新幹線', jp_reading: 'しんかんせん', en: 'Shinkansen', en_ipa: '/ʃɪnˈkɑːnsɛn/', zh: '新幹線' }
+        ],
+        questions: [
+          {
+            key: 'q1',
+            label: '題目 1（日文關鍵字）',
+            question: '「為了轉乘新幹線，應該從哪個剪票口出去？」下列空格最適合填入哪個詞？\n新幹線に（　　）にはどの改札を出ればいいですか？',
+            options: ['A. 乗り換える', 'B. 預かる', 'C. 並ぶ', 'D. 予約する'],
+            answer: 'A',
+            explanation: '「乗り換える（のりかえる）」表示轉乘交通工具；「預かる」是寄放、「並ぶ」是排隊、「予約する」是預約。'
+          },
+          {
+            key: 'q2',
+            label: '題目 2（英文翻譯）',
+            question: '「どの改札を出ればいいですか？」最自然道地的英文表達是？',
+            options: [
+              'A. Where can I buy a Shinkansen ticket?',
+              'B. Which ticket gate should I exit?',
+              'C. How long does the Shinkansen take?',
+              'D. Is this train going to the airport?'
+            ],
+            answer: 'B',
+            explanation: '「改札」對應英文 ticket gate，「出ればいいですか」用 should I exit 詢問建議最自然。'
+          },
+          {
+            key: 'q3',
+            label: '題目 3（雙語單字）',
+            question: '請問中文「剪票口」對應的正確英日配對是哪一項？',
+            options: [
+              'A. 荷物 / luggage',
+              'B. おすすめ / recommendation',
+              'C. 改札 / ticket gate',
+              'D. 出口 / platform'
+            ],
+            answer: 'C',
+            explanation: '「改札（かいさつ）」即英文的 ticket gate，在日本車站找轉乘出口時非常常用。'
+          }
+        ]
+      },
+      {
+        id: 'l2',
+        tabLabel: '範例 2：寄放行李',
+        topic: '主題：日本旅遊與交通（飯店櫃檯）',
+        jpSentence: 'チェックイン前ですが、荷物を預かっていただけますか？',
+        jpReading: 'チェックイン前(まえ)ですが、荷物(にもつ)を預(あず)かっていただけますか？',
+        enSentence: "I know it's before check-in, but could you hold my luggage for me?",
+        enIpa: '/aɪ noʊ ɪts bɪˈfɔːr ˈtʃɛk ɪn, bʌt kʊd juː hoʊld maɪ ˈlʌɡɪdʒ fɔːr miː/',
+        zhMeaning: '雖然還沒到入住時間，請問可以先幫我寄放行李嗎？',
+        aaBbNote: '【日文 ～ですが（先鋪陳前提、緩和語氣）】＝【英文 I know ..., but ...】；【日文 預かっていただけますか（能請您代為保管嗎）】＝【英文 could you hold ... for me】。',
+        vocab: [
+          { jp: '荷物', jp_reading: 'にもつ', en: 'luggage', en_ipa: '/ˈlʌɡɪdʒ/', zh: '行李' },
+          { jp: '預かる', jp_reading: 'あずかる', en: 'hold / keep', en_ipa: '/hoʊld/', zh: '代為保管' },
+          { jp: 'チェックイン前', jp_reading: 'チェックインまえ', en: 'before check-in', en_ipa: '/bɪˈfɔːr ˈtʃɛk ɪn/', zh: '入住前' }
+        ],
+        questions: [
+          {
+            key: 'q1',
+            label: '題目 1（日文關鍵字）',
+            question: '想禮貌詢問飯店櫃檯「可以幫我寄放行李嗎？」，空格應填哪一項？\n荷物を（　　）いただけますか？',
+            options: ['A. 持って', 'B. 預かって', 'C. 買って', 'D. 歩いて'],
+            answer: 'B',
+            explanation: '對方替自己保管行李要用「預かる（あずかる）」，搭配「～ていただけますか」是非常得體的禮貌請求。'
+          },
+          {
+            key: 'q2',
+            label: '題目 2（英文翻譯）',
+            question: '想在英文中表達「請問可以幫我寄放行李嗎？」，下列哪一句最自然？',
+            options: [
+              'A. Could you hold my luggage for me?',
+              'B. Could you pack my suitcase now?',
+              'C. Where can I rent a big bag?',
+              'D. Can I check out two hours later?'
+            ],
+            answer: 'A',
+            explanation: '在飯店櫃檯寄放行李最常用的動詞是 hold（或 store），搭配 luggage 即可自然表達。'
+          },
+          {
+            key: 'q3',
+            label: '題目 3（雙語單字）',
+            question: '看到日文「荷物（にもつ）」，對應的中英配對為何？',
+            options: [
+              'A. 車票 / ticket',
+              'B. 護照 / passport',
+              'C. 行李 / luggage',
+              'D. 鑰匙 / room key'
+            ],
+            answer: 'C',
+            explanation: '「荷物」指隨身或托運的行李，對應英文 luggage（不可數名詞）或 bags。'
+          }
+        ]
+      },
+      {
+        id: 'l3',
+        tabLabel: '範例 3：餐廳點餐',
+        topic: '主題：日本旅遊與交通（在地美食點餐）',
+        jpSentence: 'おすすめのメニューは何ですか？辛いものは少し苦手なんです。',
+        jpReading: 'おすすめのメニューは何(なん)ですか？辛(から)いものは少(すこ)し苦手(にがて)なんです。',
+        enSentence: "What do you recommend on the menu? I'm not great with spicy food.",
+        enIpa: '/wʌt duː juː ˌrɛkəˈmɛnd ɒn ðə ˈmɛnjuː? aɪm nɒt ɡreɪt wɪð ˈspaɪsi fuːd/',
+        zhMeaning: '請問店裡推薦的餐點是什麼？我不太能吃辣。',
+        aaBbNote: '【日文 おすすめ（推薦的）】＝【英文 recommend】；【日文 ～は少し苦手なんです（委婉說不太能吃）】＝【英文 I\'m not great with ...】，比直接說討厭更禮貌自然。',
+        vocab: [
+          { jp: 'おすすめ', jp_reading: 'おすすめ', en: 'recommendation', en_ipa: '/ˌrɛkəmɛnˈdeɪʃən/', zh: '推薦' },
+          { jp: '辛い', jp_reading: 'からい', en: 'spicy', en_ipa: '/ˈspaɪsi/', zh: '辣的' },
+          { jp: '苦手', jp_reading: 'にがて', en: 'not great with', en_ipa: '/nɒt ɡreɪt wɪð/', zh: '不擅長、不太敢吃' }
+        ],
+        questions: [
+          {
+            key: 'q1',
+            label: '題目 1（日文關鍵字）',
+            question: '在餐廳想委婉告訴店員「我不太能吃辣」，空格最常填哪個字？\n辛いものは少し（　　）なんです。',
+            options: ['A. 得意', 'B. 便利', 'C. 苦手', 'D. 有名'],
+            answer: 'C',
+            explanation: '「苦手（にがて）」除了不擅長，在飲食上也常用來委婉表達「不太敢吃、不太能接受」。'
+          },
+          {
+            key: 'q2',
+            label: '題目 2（英文翻譯）',
+            question: '「おすすめのメニューは何ですか？」對應最自然的英文是？',
+            options: [
+              'A. Can I have the bill, please?',
+              'B. What do you recommend on the menu?',
+              'C. Do you have a table for two?',
+              'D. Could I get this to go?'
+            ],
+            answer: 'B',
+            explanation: '點餐問店員推薦餐點，最常用 What do you recommend on the menu? 或 What\'s your specialty?。'
+          },
+          {
+            key: 'q3',
+            label: '題目 3（雙語單字）',
+            question: '中文「辣的」對應的正確英日配對是？',
+            options: [
+              'A. 辛い / spicy',
+              'B. 甘い / sweet',
+              'C. 熱い / hot',
+              'D. 新鮮 / fresh'
+            ],
+            answer: 'A',
+            explanation: '「辛い（からい）」對應 spicy，旅行點餐想確認辣度時非常實用。'
+          }
+        ]
+      }
+    ];
+
+    var currentIdx = 0;
+    var userAnswersByLesson = {};
+    var gradedByLesson = {};
+    var cachedVoices = [];
+
+    function loadBrowserVoices() {
+      if ('speechSynthesis' in window && window.speechSynthesis.getVoices) {
+        cachedVoices = window.speechSynthesis.getVoices() || [];
+      }
+    }
+
+    if ('speechSynthesis' in window) {
+      loadBrowserVoices();
+      window.speechSynthesis.onvoiceschanged = loadBrowserVoices;
+    }
+
+    function stripFuriganaJs(text) {
+      return String(text || '').replace(/[（(][\u3040-\u309F\u30A0-\u30FFー・\s]+[）)]/g, '').trim();
+    }
+
+    function pickBestVoice(lang) {
+      loadBrowserVoices();
+      var prefix = String(lang || '').toLowerCase().slice(0, 2);
+      var matched = [];
+      for (var i = 0; i < cachedVoices.length; i++) {
+        var v = cachedVoices[i];
+        if (v && v.lang && v.lang.toLowerCase().indexOf(prefix) === 0) {
+          matched.push(v);
+        }
+      }
+      if (matched.length === 0) return null;
+      var best = matched[0];
+      var bestScore = -999;
+      for (var j = 0; j < matched.length; j++) {
+        var mv = matched[j];
+        var nameLower = String(mv.name || '').toLowerCase();
+        var s = 0;
+        if (mv.lang.toLowerCase() === String(lang || '').toLowerCase()) s += 20;
+        if (mv.localService) s += 15;
+        if (nameLower.indexOf('enhanced') !== -1 || nameLower.indexOf('premium') !== -1 || nameLower.indexOf('natural') !== -1) s += 30;
+        if (prefix === 'ja' && (nameLower.indexOf('kyoko') !== -1 || nameLower.indexOf('otoya') !== -1 || nameLower.indexOf('google') !== -1 || nameLower.indexOf('haruka') !== -1)) s += 25;
+        if (prefix === 'en' && (nameLower.indexOf('samantha') !== -1 || nameLower.indexOf('daniel') !== -1 || nameLower.indexOf('google us') !== -1 || nameLower.indexOf('alex') !== -1)) s += 25;
+        if (s > bestScore) {
+          bestScore = s;
+          best = mv;
+        }
+      }
+      return best;
+    }
+
+    function speakText(text, lang, rate) {
+      if (!('speechSynthesis' in window)) {
+        alert('此瀏覽器不支援語音朗讀，請改用 Safari 或 Chrome 開啟。');
+        return;
+      }
+      var cleanText = String(lang || '').indexOf('ja') === 0 ? stripFuriganaJs(text) : String(text || '').trim();
+      if (!cleanText) return;
+      window.speechSynthesis.cancel();
+      var utter = new SpeechSynthesisUtterance(cleanText);
+      utter.lang = lang;
+      utter.rate = rate;
+      var bestVoice = pickBestVoice(lang);
+      if (bestVoice) utter.voice = bestVoice;
+      window.speechSynthesis.speak(utter);
+    }
+
+    function speakCurrent(lang, rate) {
+      var lesson = DEMO_LESSONS[currentIdx];
+      var text = lang === 'ja-JP' ? lesson.jpSentence : lesson.enSentence;
+      speakText(text, lang, rate);
+    }
+
+    function updateStatsBar() {
+      var completed = 0;
+      for (var i = 0; i < DEMO_LESSONS.length; i++) {
+        if (gradedByLesson[DEMO_LESSONS[i].id]) completed++;
+      }
+      document.getElementById('stats-text').innerText =
+        '已體驗 ' + completed + ' / ' + DEMO_LESSONS.length + ' 句 ｜ 瀏覽器離線語音即時試玩';
+    }
+
+    function renderTabs() {
+      var wrap = document.getElementById('lesson-tabs');
+      wrap.innerHTML = '';
+      for (var i = 0; i < DEMO_LESSONS.length; i++) {
+        (function(idx) {
+          var item = DEMO_LESSONS[idx];
+          var btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'lesson-tab' + (idx === currentIdx ? ' active' : '');
+          btn.innerText = (gradedByLesson[item.id] ? '✓ ' : '') + item.tabLabel;
+          btn.onclick = function() {
+            currentIdx = idx;
+            renderLesson();
+          };
+          wrap.appendChild(btn);
+        })(i);
+      }
+    }
+
+    function updateSubmitButtonText() {
+      var lesson = DEMO_LESSONS[currentIdx];
+      var ansMap = userAnswersByLesson[lesson.id] || {};
+      var done = Object.keys(ansMap).length;
+      document.getElementById('submit-btn').innerText =
+        '送出批改（已完成 ' + done + ' / ' + lesson.questions.length + ' 題）';
+    }
+
+    function renderReviewPanel(lesson) {
+      var wrap = document.getElementById('review-container');
+      wrap.innerHTML = '';
+
+      var card = document.createElement('div');
+      card.className = 'card';
+
+      var details = document.createElement('details');
+      details.className = 'review-details';
+      details.open = true;
+
+      var summary = document.createElement('summary');
+      summary.innerText = '展開／收合今日重點回顧（中文・語感對照・核心單字）';
+      details.appendChild(summary);
+
+      var body = document.createElement('div');
+      body.className = 'review-body';
+
+      var zhLabel = document.createElement('div');
+      zhLabel.className = 'review-label';
+      zhLabel.innerText = '中文翻譯';
+      body.appendChild(zhLabel);
+
+      var zhVal = document.createElement('div');
+      zhVal.innerText = lesson.zhMeaning;
+      body.appendChild(zhVal);
+
+      var aaLabel = document.createElement('div');
+      aaLabel.className = 'review-label';
+      aaLabel.innerText = '雙語語感對照（日文 AA ＝ 英文 BB）';
+      body.appendChild(aaLabel);
+
+      var aaVal = document.createElement('div');
+      aaVal.innerText = lesson.aaBbNote;
+      body.appendChild(aaVal);
+
+      var vLabel = document.createElement('div');
+      vLabel.className = 'review-label';
+      vLabel.innerText = '核心單字';
+      body.appendChild(vLabel);
+
+      var ul = document.createElement('ul');
+      ul.className = 'review-vocab-list';
+      for (var i = 0; i < lesson.vocab.length; i++) {
+        var v = lesson.vocab[i];
+        var li = document.createElement('li');
+        li.innerText = v.jp + '（' + v.jp_reading + '） / ' + v.en + ' ' + v.en_ipa + ' — ' + v.zh;
+        ul.appendChild(li);
+      }
+      body.appendChild(ul);
+
+      details.appendChild(body);
+      card.appendChild(details);
+      wrap.appendChild(card);
+    }
+
+    function renderSpacedRepetitionBox(allCorrect) {
+      var info = document.createElement('div');
+      info.className = 'info-box';
+
+      var title = document.createElement('b');
+      title.innerText = '正式版間隔重複複習排程示範';
+      info.appendChild(title);
+      info.appendChild(document.createElement('br'));
+
+      var desc = document.createElement('span');
+      desc.innerText = allCorrect
+        ? '本次全對！在正式系統中，這一句會自動推進至下一個複習梯度，直到真正記熟畢業；答錯則會自動重設為 1 天後重測。'
+        : '這題有答錯沒關係！在正式系統中，系統會自動把這一句排進「1 天後重測」，並納入週六總複習，幫你補齊弱點。';
+      info.appendChild(desc);
+
+      var steps = document.createElement('div');
+      steps.className = 'sr-steps';
+      var labels = ['新句 3 天', '→', '7 天', '→', '14 天', '→', '30 天', '→', 'Mastered 畢業'];
+      for (var i = 0; i < labels.length; i++) {
+        var sp = document.createElement('span');
+        if (labels[i] === '→') {
+          sp.innerText = '→';
+        } else {
+          sp.className = 'sr-chip' + (i === labels.length - 1 ? ' mastered' : '');
+          sp.innerText = labels[i];
+        }
+        steps.appendChild(sp);
+      }
+      info.appendChild(steps);
+      return info;
+    }
+
+    function renderGradedResult(lesson) {
+      var ansMap = userAnswersByLesson[lesson.id] || {};
+      var resWrap = document.getElementById('result-container');
+      resWrap.innerHTML = '';
+
+      var card = document.createElement('div');
+      card.className = 'card';
+
+      var h2 = document.createElement('h2');
+      h2.innerText = '批改結果';
+      card.appendChild(h2);
+
+      var allCorrect = true;
+      for (var i = 0; i < lesson.questions.length; i++) {
+        var q = lesson.questions[i];
+        var userAns = (ansMap[q.key] || '').toUpperCase();
+        var isOk = userAns === q.answer;
+        if (!isOk) allCorrect = false;
+
+        var box = document.createElement('div');
+        box.className = 'res-box ' + (isOk ? 'ok' : 'bad');
+
+        var b = document.createElement('b');
+        b.innerText = q.label + '：' + (isOk ? '答對了！' : '答錯囉（正確答案：' + q.answer + '）');
+        box.appendChild(b);
+        box.appendChild(document.createElement('br'));
+
+        var chosen = document.createElement('span');
+        chosen.innerText = '你的選擇：' + userAns;
+        box.appendChild(chosen);
+        box.appendChild(document.createElement('br'));
+
+        var exp = document.createElement('span');
+        exp.innerText = '解析：' + q.explanation;
+        box.appendChild(exp);
+
+        card.appendChild(box);
+      }
+
+      card.appendChild(renderSpacedRepetitionBox(allCorrect));
+
+      var retryBtn = document.createElement('button');
+      retryBtn.type = 'button';
+      retryBtn.className = 'secondary-btn';
+      retryBtn.innerText = '重新作答這一課';
+      retryBtn.onclick = function() {
+        gradedByLesson[lesson.id] = false;
+        userAnswersByLesson[lesson.id] = {};
+        renderLesson();
+      };
+      card.appendChild(retryBtn);
+
+      if (currentIdx < DEMO_LESSONS.length - 1) {
+        var nextBtn = document.createElement('button');
+        nextBtn.type = 'button';
+        nextBtn.className = 'submit-btn';
+        nextBtn.style.marginTop = '10px';
+        nextBtn.innerText = '體驗下一句範例';
+        nextBtn.onclick = function() {
+          currentIdx++;
+          renderLesson();
+          window.scrollTo({ top: 0, behavior: 'smooth' });
+        };
+        card.appendChild(nextBtn);
+      }
+
+      resWrap.appendChild(card);
+      renderReviewPanel(lesson);
+    }
+
+    function gradeCurrentLesson() {
+      var lesson = DEMO_LESSONS[currentIdx];
+      var ansMap = userAnswersByLesson[lesson.id] || {};
+      for (var i = 0; i < lesson.questions.length; i++) {
+        var q = lesson.questions[i];
+        if (!ansMap[q.key]) {
+          alert('請先完成「' + q.label + '」喔！');
+          return;
+        }
+      }
+      gradedByLesson[lesson.id] = true;
+      renderLesson();
+    }
+
+    function renderLesson() {
+      var lesson = DEMO_LESSONS[currentIdx];
+      if (!userAnswersByLesson[lesson.id]) {
+        userAnswersByLesson[lesson.id] = {};
+      }
+      var ansMap = userAnswersByLesson[lesson.id];
+
+      updateStatsBar();
+      renderTabs();
+
+      document.getElementById('lesson-topic').innerText = lesson.topic;
+      document.getElementById('jp-display').innerText = stripFuriganaJs(lesson.jpSentence);
+      document.getElementById('jp-read-display').innerText = '讀音：' + lesson.jpReading;
+      document.getElementById('en-display').innerText = lesson.enSentence;
+      document.getElementById('en-ipa-display').innerText = '音標：' + lesson.enIpa;
+      document.getElementById('zh-display').innerText = '中文：' + lesson.zhMeaning;
+
+      var quizContainer = document.getElementById('quiz-container');
+      var submitCard = document.getElementById('submit-card');
+      var resContainer = document.getElementById('result-container');
+      var reviewContainer = document.getElementById('review-container');
+
+      quizContainer.innerHTML = '';
+      resContainer.innerHTML = '';
+      reviewContainer.innerHTML = '';
+
+      if (gradedByLesson[lesson.id]) {
+        quizContainer.style.display = 'none';
+        submitCard.style.display = 'none';
+        renderGradedResult(lesson);
+        return;
+      }
+
+      quizContainer.style.display = 'block';
+      submitCard.style.display = 'block';
+
+      for (var i = 0; i < lesson.questions.length; i++) {
+        (function(q) {
+          var card = document.createElement('div');
+          card.className = 'card';
+
+          var titleEl = document.createElement('div');
+          titleEl.className = 'q-title';
+          titleEl.appendChild(document.createTextNode(q.label));
+          var lines = String(q.question).split('\n');
+          for (var li = 0; li < lines.length; li++) {
+            titleEl.appendChild(document.createElement('br'));
+            titleEl.appendChild(document.createTextNode(lines[li]));
+          }
+          card.appendChild(titleEl);
+
+          for (var j = 0; j < q.options.length; j++) {
+            (function(optText) {
+              var letter = optText.trim().charAt(0).toUpperCase();
+              var btn = document.createElement('button');
+              btn.type = 'button';
+              btn.className = 'opt-btn' + (ansMap[q.key] === letter ? ' selected' : '');
+              btn.innerText = optText;
+              btn.onclick = function() {
+                ansMap[q.key] = letter;
+                var siblings = card.querySelectorAll('.opt-btn');
+                for (var s = 0; s < siblings.length; s++) {
+                  siblings[s].classList.remove('selected');
+                }
+                btn.classList.add('selected');
+                updateSubmitButtonText();
+              };
+              card.appendChild(btn);
+            })(q.options[j]);
+          }
+
+          quizContainer.appendChild(card);
+        })(lesson.questions[i]);
+      }
+
+      updateSubmitButtonText();
+    }
+
+    document.getElementById('cta-copy-btn').addEventListener('click', function(ev) {
+      var hrefVal = this.getAttribute('href') || '';
+      if (hrefVal.indexOf('<範本試算表_COPY_連結>') !== -1 || hrefVal.indexOf('http') !== 0) {
+        ev.preventDefault();
+        alert('作者尚未填入公開 Google 試算表範本連結，請稍後再試或先參考 SETUP_GUIDE.md！');
+      }
+    });
+
+    renderLesson();
+  </script>
+</body>
+</html>
