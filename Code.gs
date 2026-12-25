@@ -9,6 +9,190 @@ function getProfileMap_(sheet) {
   return map;
 }
 
+function setProfileValue_(profileSheet, profile, key, value) {
+  if (profile[key] && profile[key].row) {
+    profileSheet.getRange(profile[key].row, 2).setValue(value);
+    profile[key].value = value;
+  } else {
+    profileSheet.appendRow([key, value]);
+    profile[key] = { value: value, row: profileSheet.getLastRow() };
+  }
+}
+
+function getLevelConfig_(profile) {
+  let target = 50;
+  if (profile && profile['Level_Up_Target'] && profile['Level_Up_Target'].value !== '') {
+    const parsed = Number(profile['Level_Up_Target'].value);
+    if (!isNaN(parsed) && parsed >= 5) target = Math.floor(parsed);
+  }
+  let topicRotate = 7;
+  if (profile && profile['Topic_Rotate_Count'] && profile['Topic_Rotate_Count'].value !== '') {
+    const parsedT = Number(profile['Topic_Rotate_Count'].value);
+    if (!isNaN(parsedT) && parsedT >= 1) topicRotate = Math.floor(parsedT);
+  }
+  let autoLevelEnabled = true;
+  if (profile && profile['Auto_Level_Enabled'] && profile['Auto_Level_Enabled'].value !== '') {
+    const raw = profile['Auto_Level_Enabled'].value;
+    if (raw === false) {
+      autoLevelEnabled = false;
+    } else {
+      const u = String(raw).trim().toUpperCase();
+      if (u === 'FALSE' || u === 'NO' || u === 'OFF' || u === '0') autoLevelEnabled = false;
+    }
+  }
+  return {
+    target: target,
+    topicRotate: topicRotate,
+    wrongStreakLimit: 3,
+    downgradeKeepProgress: Math.max(0, Math.round(target * 0.7)),
+    autoLevelEnabled: autoLevelEnabled,
+    ladders: {
+      JP: ['N5', 'N4', 'N3', 'N2', 'N1'],
+      EN: ['A1', 'A2', 'B1', 'B2', 'C1']
+    }
+  };
+}
+
+function normalizeLevel_(langKey, rawLevel, ladders) {
+  const ladder = ladders[langKey] || [];
+  const upper = String(rawLevel || '').trim().toUpperCase();
+  for (let i = 0; i < ladder.length; i++) {
+    if (upper === ladder[i]) return { code: ladder[i], index: i };
+  }
+  const rx = langKey === 'JP' ? /\b(N[1-5])\b/ : /\b([ABC][12])\b/;
+  const m = upper.match(rx);
+  if (m) {
+    const idx = ladder.indexOf(m[1]);
+    if (idx !== -1) return { code: m[1], index: idx };
+  }
+  return { code: String(rawLevel || '').trim(), index: -1 };
+}
+
+function getDifficultyStageHint_(langKey, rawLevel, progress, config) {
+  const label = langKey === 'JP' ? '日文' : '英文';
+  const target = config.target;
+  const safeProgress = Math.max(0, Number(progress || 0));
+  const info = normalizeLevel_(langKey, rawLevel, config.ladders);
+  const ladder = config.ladders[langKey] || [];
+  const nextLevel = (info.index >= 0 && info.index < ladder.length - 1) ? ladder[info.index + 1] : '';
+  const ratio = target > 0 ? (safeProgress / target) : 0;
+
+  if (ratio < 0.32) {
+    return label + '目前在 ' + info.code + ' 適應期（' + safeProgress + '/' + target + '），請以基礎高頻核心句型與簡潔短句為主，建立穩定語感。';
+  }
+  if (ratio < 0.72) {
+    return label + '目前在 ' + info.code + ' 穩定期（' + safeProgress + '/' + target + '），請使用標準複合句並適度加入常見口語或禮貌變化。';
+  }
+  return label + '目前在 ' + info.code + ' 衝刺銜接期（' + safeProgress + '/' + target + '），請使用進階自然表達' +
+    (nextLevel ? ('，並自然融入少量 ' + nextLevel + ' 常見詞彙或句型作為升級預熱') : '') + '。';
+}
+
+function updateLanguageProgression_(profileSheet, profile, langKey, isCorrect, config) {
+  const levelKey = langKey + '_Level';
+  const progressKey = langKey + '_Progress';
+  const wrongKey = langKey + '_Wrong_Streak';
+  const langLabel = langKey === 'JP' ? '日文' : '英文';
+
+  const rawLevel = (profile[levelKey] && profile[levelKey].value !== undefined) ? profile[levelKey].value : '';
+  const info = normalizeLevel_(langKey, rawLevel, config.ladders);
+  const ladder = config.ladders[langKey] || [];
+
+  let progress = (profile[progressKey] && profile[progressKey].value !== '')
+    ? (Number(profile[progressKey].value) || 0) : 0;
+  let wrongStreak = (profile[wrongKey] && profile[wrongKey].value !== '')
+    ? (Number(profile[wrongKey].value) || 0) : 0;
+
+  if (isCorrect) {
+    wrongStreak = 0;
+    progress += 1;
+    if (config.autoLevelEnabled && info.index >= 0 && progress >= config.target) {
+      if (info.index < ladder.length - 1) {
+        const nextLevel = ladder[info.index + 1];
+        setProfileValue_(profileSheet, profile, levelKey, nextLevel);
+        setProfileValue_(profileSheet, profile, progressKey, 0);
+        setProfileValue_(profileSheet, profile, wrongKey, 0);
+        return {
+          type: 'ok',
+          message: langLabel + '已於 ' + info.code + ' 累積答對 ' + config.target + ' 句，恭喜自動升級為 ' + nextLevel + '！'
+        };
+      }
+      setProfileValue_(profileSheet, profile, progressKey, progress);
+      setProfileValue_(profileSheet, profile, wrongKey, 0);
+      if (progress === config.target) {
+        return {
+          type: 'ok',
+          message: langLabel + '已於最高階 ' + info.code + ' 累積答對 ' + config.target + ' 句，太厲害了！'
+        };
+      }
+      return null;
+    }
+    setProfileValue_(profileSheet, profile, progressKey, progress);
+    setProfileValue_(profileSheet, profile, wrongKey, 0);
+    return null;
+  }
+
+  wrongStreak += 1;
+  if (config.autoLevelEnabled && info.index > 0 && wrongStreak >= config.wrongStreakLimit) {
+    const prevLevel = ladder[info.index - 1];
+    const keptProgress = config.downgradeKeepProgress;
+    setProfileValue_(profileSheet, profile, levelKey, prevLevel);
+    setProfileValue_(profileSheet, profile, progressKey, keptProgress);
+    setProfileValue_(profileSheet, profile, wrongKey, 0);
+    return {
+      type: 'bad',
+      message: '系統偵測' + langLabel + '近期連續 ' + config.wrongStreakLimit + ' 題較吃力，已先為您調回 ' + prevLevel + ' 衝刺期（' + keptProgress + '/' + config.target + '）暖身，再答對 ' + (config.target - keptProgress) + ' 句即可再次挑戰升級。'
+    };
+  }
+  if (wrongStreak >= config.wrongStreakLimit && info.index <= 0) {
+    wrongStreak = 0;
+  }
+  setProfileValue_(profileSheet, profile, progressKey, progress);
+  setProfileValue_(profileSheet, profile, wrongKey, wrongStreak);
+  return null;
+}
+
+function updateTopicRotation_(ss, profileSheet, profile, manualNewTopic, config) {
+  if (manualNewTopic) {
+    setProfileValue_(profileSheet, profile, 'Current_Topic', manualNewTopic);
+    setProfileValue_(profileSheet, profile, 'Topic_Progress', 0);
+    return {
+      type: 'ok',
+      message: '已將明天的主題切換為：' + manualNewTopic + '（新領域進度 0/' + config.topicRotate + '）'
+    };
+  }
+
+  let topicProgress = (profile['Topic_Progress'] && profile['Topic_Progress'].value !== '')
+    ? (Number(profile['Topic_Progress'].value) || 0) : 0;
+  topicProgress += 1;
+
+  if (topicProgress >= config.topicRotate) {
+    const topicsSheet = ss.getSheetByName('Topics');
+    const topicList = [];
+    if (topicsSheet) {
+      const topicsData = topicsSheet.getDataRange().getValues();
+      for (let i = 1; i < topicsData.length; i++) {
+        if (topicsData[i][1]) topicList.push(String(topicsData[i][1]).trim());
+      }
+    }
+    if (topicList.length > 1) {
+      const currentTopic = (profile['Current_Topic'] && profile['Current_Topic'].value)
+        ? String(profile['Current_Topic'].value).trim() : '';
+      const curIdx = topicList.indexOf(currentTopic);
+      const nextIdx = (curIdx === -1) ? 0 : ((curIdx + 1) % topicList.length);
+      const nextTopic = topicList[nextIdx];
+      setProfileValue_(profileSheet, profile, 'Current_Topic', nextTopic);
+      setProfileValue_(profileSheet, profile, 'Topic_Progress', 0);
+      return {
+        type: 'ok',
+        message: '目前領域已學滿 ' + config.topicRotate + ' 句！明天將自動切換至下一個領域：「' + nextTopic + '」'
+      };
+    }
+  }
+
+  setProfileValue_(profileSheet, profile, 'Topic_Progress', topicProgress);
+  return null;
+}
+
 function getWebAppToken_() {
   const props = PropertiesService.getScriptProperties();
   let token = props.getProperty('WEB_APP_TOKEN');
@@ -548,11 +732,20 @@ function sendDailyLessonCore_(options) {
   }
   const hasWeeklyReview = isSaturday && weeklyReviewPool.length > 0;
 
+  const levelCfg = getLevelConfig_(profile);
+  const jpProg = (profile['JP_Progress'] && profile['JP_Progress'].value !== '') ? Number(profile['JP_Progress'].value) : 0;
+  const enProg = (profile['EN_Progress'] && profile['EN_Progress'].value !== '') ? Number(profile['EN_Progress'].value) : 0;
+  const jpStageHint = getDifficultyStageHint_('JP', jpLevel, jpProg, levelCfg);
+  const enStageHint = getDifficultyStageHint_('EN', enLevel, enProg, levelCfg);
+
   const prompt = `
 你是一位專業且親切的英日雙語家教，請為台灣學習者設計今日的「每日一句」。
 【學習設定】
 - 主題：${topic}
 - 日文程度：${jpLevel} / 英文程度：${enLevel}
+- 同級漸進微調指引：
+  1. ${jpStageHint}
+  2. ${enStageHint}
 - 最近學過（請勿重複出題，並可從中挑選有關聯的句子做差異比較）：
 ${recentPairs.length > 0 ? recentPairs.join('\n') : '無'}
 ${dueReview ? `- 今日需順便出 1 題舊句複習題，舊句為：日文「${dueReview.jp}」/ 英文「${dueReview.en}」` : ''}
@@ -733,10 +926,18 @@ function getLearningStats_(logSheet, profile) {
   const consecutiveCorrect = (profile && profile['Consecutive_Correct'])
     ? (Number(profile['Consecutive_Correct'].value || 0) || 0)
     : 0;
+  const levelCfg = getLevelConfig_(profile);
   return {
     totalLearned: totalLearned,
     masteredCount: masteredCount,
-    consecutiveCorrect: consecutiveCorrect
+    consecutiveCorrect: consecutiveCorrect,
+    jpLevel: (profile && profile['JP_Level']) ? String(profile['JP_Level'].value || '') : '',
+    jpProgress: (profile && profile['JP_Progress']) ? (Number(profile['JP_Progress'].value || 0) || 0) : 0,
+    enLevel: (profile && profile['EN_Level']) ? String(profile['EN_Level'].value || '') : '',
+    enProgress: (profile && profile['EN_Progress']) ? (Number(profile['EN_Progress'].value || 0) || 0) : 0,
+    levelTarget: levelCfg.target,
+    topicProgress: (profile && profile['Topic_Progress']) ? (Number(profile['Topic_Progress'].value || 0) || 0) : 0,
+    topicTarget: levelCfg.topicRotate
   };
 }
 
@@ -1046,7 +1247,10 @@ function buildHistoryHtml_(logSheet, profile, token) {
 </head>
 <body>
   <div class="stats-bar">
-    <span id="stats-text"></span>
+    <div>
+      <div id="stats-text"></div>
+      <div id="level-stats-text" style="font-size:12px;font-weight:500;margin-top:3px;opacity:0.92;"></div>
+    </div>
     <a id="back-link" class="nav-link" target="_top" style="display:none;">返回最新測驗</a>
   </div>
   <div class="tab-row">
@@ -1061,6 +1265,10 @@ function buildHistoryHtml_(logSheet, profile, token) {
 
     document.getElementById('stats-text').innerText =
       '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
+    document.getElementById('level-stats-text').innerText =
+      'JP ' + DATA.stats.jpLevel + ' (' + DATA.stats.jpProgress + '/' + DATA.stats.levelTarget + ') ｜ EN ' +
+      DATA.stats.enLevel + ' (' + DATA.stats.enProgress + '/' + DATA.stats.levelTarget + ') ｜ 領域 ' +
+      DATA.stats.topicProgress + '/' + DATA.stats.topicTarget;
 
     if (DATA.latestQuizUrl) {
       var backEl = document.getElementById('back-link');
@@ -1467,7 +1675,10 @@ function doGet(e) {
 </head>
 <body>
   <div class="stats-bar">
-    <span id="stats-text"></span>
+    <div>
+      <div id="stats-text"></div>
+      <div id="level-stats-text" style="font-size:12px;font-weight:500;margin-top:3px;opacity:0.92;"></div>
+    </div>
     <a id="history-link" class="nav-link" target="_top" style="display:none;">歷史回顧</a>
   </div>
   <div class="card">
@@ -1516,6 +1727,10 @@ function doGet(e) {
 
     document.getElementById('stats-text').innerText =
       '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
+    document.getElementById('level-stats-text').innerText =
+      'JP ' + DATA.stats.jpLevel + ' (' + DATA.stats.jpProgress + '/' + DATA.stats.levelTarget + ') ｜ EN ' +
+      DATA.stats.enLevel + ' (' + DATA.stats.enProgress + '/' + DATA.stats.levelTarget + ') ｜ 領域 ' +
+      DATA.stats.topicProgress + '/' + DATA.stats.topicTarget;
     if (DATA.historyUrl) {
       const hLink = document.getElementById('history-link');
       hLink.href = DATA.historyUrl;
@@ -1740,6 +1955,8 @@ function submitQuiz(payload) {
 
   let allCorrect = true;
   let todayAllCorrect = true;
+  let q1Result = null;
+  let q2Result = null;
   let q3Result = null;
   let html = '<div class="card"><h2>批改結果</h2>';
   const ansSummary = [];
@@ -1749,6 +1966,8 @@ function submitQuiz(payload) {
     const correctAns = (item.q.answer || '').trim().charAt(0).toUpperCase();
     const isOk = userAns === correctAns;
     if (!isOk) allCorrect = false;
+    if (item.key === 'q1') q1Result = isOk;
+    if (item.key === 'q2') q2Result = isOk;
     if (item.key === 'q3') {
       q3Result = isOk;
     } else if (!isOk) {
@@ -1801,14 +2020,35 @@ function submitQuiz(payload) {
   streak = allCorrect ? streak + 1 : 0;
   if (streak >= 5) {
     streak = 0;
-    html += '<div class="res-box ok"><b>恭喜你連續 5 天全對！</b>建議明天到試算表將難度調高一級！</div>';
+    html += '<div class="res-box ok"><b>恭喜你連續 5 天全對！</b>學習節奏很穩，系統正持續累積你的英日升級進度！</div>';
   }
-  profileSheet.getRange(profile['Consecutive_Correct'].row, 2).setValue(streak);
+  setProfileValue_(profileSheet, profile, 'Consecutive_Correct', streak);
 
-  if (payload.newTopic) {
-    profileSheet.getRange(profile['Current_Topic'].row, 2).setValue(payload.newTopic);
-    html += '<div class="res-box ok">已將明天的主題切換為：<b>' + escapeHtml_(payload.newTopic) + '</b></div>';
+  const levelCfg = getLevelConfig_(profile);
+  if (q1Result !== null) {
+    const jpNotice = updateLanguageProgression_(profileSheet, profile, 'JP', q1Result, levelCfg);
+    if (jpNotice) {
+      html += '<div class="res-box ' + jpNotice.type + '"><b>' + escapeHtml_(jpNotice.message) + '</b></div>';
+    }
   }
+  if (q2Result !== null) {
+    const enNotice = updateLanguageProgression_(profileSheet, profile, 'EN', q2Result, levelCfg);
+    if (enNotice) {
+      html += '<div class="res-box ' + enNotice.type + '"><b>' + escapeHtml_(enNotice.message) + '</b></div>';
+    }
+  }
+
+  const topicNotice = updateTopicRotation_(ss, profileSheet, profile, payload.newTopic, levelCfg);
+  if (topicNotice) {
+    html += '<div class="res-box ' + topicNotice.type + '"><b>' + escapeHtml_(topicNotice.message) + '</b></div>';
+  }
+
+  const jpNowProg = (profile['JP_Progress'] && profile['JP_Progress'].value !== '') ? Number(profile['JP_Progress'].value) : 0;
+  const enNowProg = (profile['EN_Progress'] && profile['EN_Progress'].value !== '') ? Number(profile['EN_Progress'].value) : 0;
+  const topicNowProg = (profile['Topic_Progress'] && profile['Topic_Progress'].value !== '') ? Number(profile['Topic_Progress'].value) : 0;
+  const jpNowLvl = (profile['JP_Level'] && profile['JP_Level'].value) ? String(profile['JP_Level'].value) : '';
+  const enNowLvl = (profile['EN_Level'] && profile['EN_Level'].value) ? String(profile['EN_Level'].value) : '';
+  html += '<div class="res-box ok">目前等級與領域進度：<b>JP ' + escapeHtml_(jpNowLvl) + ' (' + jpNowProg + '/' + levelCfg.target + ')</b> ｜ <b>EN ' + escapeHtml_(enNowLvl) + ' (' + enNowProg + '/' + levelCfg.target + ')</b> ｜ 領域 <b>' + topicNowProg + '/' + levelCfg.topicRotate + '</b></div>';
 
   html += '</div>';
   return { html: html, studyNotes: studyNotes };
