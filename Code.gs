@@ -426,6 +426,20 @@ function stripFurigana_(text) {
     .trim();
 }
 
+function getPausePendingLimit_(profile) {
+  if (!profile || !profile['Pause_If_Pending']) return 1;
+  const raw = profile['Pause_If_Pending'].value;
+  if (raw === '' || raw === null || raw === undefined) return 1;
+  if (raw === false) return 0;
+  if (raw === true) return 1;
+  const upper = String(raw).trim().toUpperCase();
+  if (upper === 'FALSE' || upper === 'NO' || upper === 'OFF' || upper === '0') return 0;
+  if (upper === 'TRUE' || upper === 'YES' || upper === 'ON') return 1;
+  const num = Number(upper);
+  if (!isNaN(num) && num >= 0) return Math.floor(num);
+  return 1;
+}
+
 function sendDailyLessonCore_(options) {
   const isPreview = Boolean(options && options.isPreview === true);
   const forceWeekly = Boolean(options && (options.forceSaturday === true || options.forceSunday === true));
@@ -452,6 +466,30 @@ function sendDailyLessonCore_(options) {
       if (rowDateStr === todayStr) {
         Logger.log(`[Skip] Daily_Log 已存在 ${todayStr} 的紀錄，略過重複寄送。`);
         return;
+      }
+    }
+
+    const pauseLimit = getPausePendingLimit_(profile);
+    if (pauseLimit > 0) {
+      let consecutivePending = 0;
+      let latestPendingDate = '';
+      for (let i = logs.length - 1; i >= 1; i--) {
+        if (!logs[i][0] && !logs[i][4]) continue;
+        const rowStatus = String(logs[i][13] || '').trim();
+        if (rowStatus === 'Pending') {
+          consecutivePending++;
+          if (!latestPendingDate) {
+            latestPendingDate = logs[i][0] instanceof Date
+              ? Utilities.formatDate(logs[i][0], 'Asia/Taipei', 'yyyy-MM-dd')
+              : String(logs[i][0] || '').trim().slice(0, 10);
+          }
+          if (consecutivePending >= pauseLimit) {
+            Logger.log('[AutoPause] 最近連續 ' + consecutivePending + ' 筆課程尚未作答（最新日期：' + latestPendingDate + '，Status=Pending），自動暫停寄信直到完成作答。');
+            return;
+          }
+        } else {
+          break;
+        }
       }
     }
   }
