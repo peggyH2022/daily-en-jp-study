@@ -277,20 +277,81 @@ function sortModelsByTier_(modelNames, tierMode) {
   return list;
 }
 
-function getAvailableModels_(apiKey, forceRefresh = false, tierMode = null) {
-  const mode = tierMode || getTierMode_(null);
+function maskApiKeyUrl_(text, secretKeys) {
+  let out = String(text || '');
+  out = out.replace(/([?&]key=)[^&\s'"\x60]+/gi, '$1***');
+  if (Array.isArray(secretKeys)) {
+    for (let i = 0; i < secretKeys.length; i++) {
+      const k = String(secretKeys[i] || '').trim();
+      if (k && k.length >= 8) {
+        out = out.split(k).join('***');
+      }
+    }
+  }
+  return out;
+}
+
+function getGeminiConfig_() {
+  const props = PropertiesService.getScriptProperties();
+  const explicitFree = String(props.getProperty('GEMINI_API_KEY_FREE') || '').trim();
+  const legacyKey = String(props.getProperty('GEMINI_API_KEY') || '').trim();
+  const freeKey = explicitFree || legacyKey;
+  const paidKey = String(props.getProperty('GEMINI_API_KEY_PAID') || '').trim();
+  const rawFallback = String(props.getProperty('USE_PAID_FALLBACK') || '').trim().toLowerCase();
+  const usePaidFallback = (rawFallback === 'true' || rawFallback === '1' || rawFallback === 'yes' || rawFallback === 'on');
+  const hasDistinctPaidKey = Boolean(paidKey && paidKey !== freeKey);
+  return {
+    freeKey: freeKey,
+    paidKey: paidKey,
+    usePaidFallback: usePaidFallback,
+    hasDistinctPaidKey: hasDistinctPaidKey,
+    secrets: [freeKey, paidKey]
+  };
+}
+
+function shouldPreferPaidForTask_(tierMode, taskOptions) {
+  if (tierMode === 'FREE') return false;
+  if (tierMode === 'PRO') return true;
+  return Boolean(taskOptions && (taskOptions.requirePro === true || taskOptions.requireSearch === true));
+}
+
+function getModelCacheKey_(keyScope) {
+  return (String(keyScope || 'FREE').toUpperCase() === 'PAID')
+    ? 'ACTIVE_GEMINI_MODELS_PAID_V3'
+    : 'ACTIVE_GEMINI_MODELS_FREE_V3';
+}
+
+function getAvailableModels_(apiKey, forceRefresh = false, tierMode = null, keyScope = 'FREE') {
+  const scopeTag = (String(keyScope || 'FREE').toUpperCase() === 'PAID') ? 'PAID' : 'FREE';
+  const mode = tierMode || ((scopeTag === 'PAID') ? 'PRO' : 'FREE');
+  const cacheKey = getModelCacheKey_(scopeTag);
   const cache = CacheService.getScriptCache();
   if (!forceRefresh) {
-    const cached = cache.get('ACTIVE_GEMINI_MODELS_V2');
+    const cached = cache.get(cacheKey);
     if (cached) {
       return sortModelsByTier_(JSON.parse(cached), mode);
     }
   }
 
   const listUrl = 'https://generativelanguage.googleapis.com/v1beta/models?key=' + encodeURIComponent(apiKey);
-  const res = UrlFetchApp.fetch(listUrl, { muteHttpExceptions: true });
-  const data = JSON.parse(res.getContentText());
-  if (!data.models) throw new Error('無法取得可用模型清單：' + res.getContentText());
+  let res;
+  try {
+    res = UrlFetchApp.fetch(listUrl, { muteHttpExceptions: true });
+  } catch (fetchErr) {
+    throw new Error('取得可用模型清單失敗：' + maskApiKeyUrl_(fetchErr && fetchErr.message ? fetchErr.message : fetchErr, [apiKey]));
+  }
+  const code = res.getResponseCode();
+  const rawText = res.getContentText();
+  let data = {};
+  try {
+    data = JSON.parse(rawText);
+  } catch (parseErr) {
+    data = {};
+  }
+  if (code !== 200 || !data.models) {
+    const errText = data.error && data.error.message ? data.error.message : rawText.slice(0, 250);
+    throw new Error('無法取得可用模型清單（HTTP ' + code + '）：' + maskApiKeyUrl_(errText, [apiKey]));
+  }
 
   const modelList = [];
   for (let i = 0; i < data.models.length; i++) {
@@ -310,27 +371,39 @@ function getAvailableModels_(apiKey, forceRefresh = false, tierMode = null) {
     }
   }
 
-  if (modelList.length === 0) throw new Error('找不到可用的 Gemini 3+ 文字生成模型');
+  if (modelList.length === 0) throw new Error('找不到可用的 Gemini 3+ 文字生成模型（' + scopeTag + '）');
 
-  cache.put('ACTIVE_GEMINI_MODELS_V2', JSON.stringify(modelList), 21600);
+  cache.put(cacheKey, JSON.stringify(modelList), 21600);
   return sortModelsByTier_(modelList, mode);
 }
 
-function callGemini_(prompt, expectJson = true, profileMap = null) {
-  const apiKey = PropertiesService.getScriptProperties().getProperty('GEMINI_API_KEY');
-  if (!apiKey) throw new Error('請先在「專案設定 > 指令碼屬性」新增 GEMINI_API_KEY');
-
-  const tierMode = getTierMode_(profileMap);
-  const models = getAvailableModels_(apiKey, false, tierMode);
+function callGeminiWithKey_(apiKey, keyScope, sortMode, prompt, expectJson, maxModelsLimit, allowBackoff, secretKeys) {
+  const scopeTag = (String(keyScope || 'FREE').toUpperCase() === 'PAID') ? 'PAID' : 'FREE';
+  const cacheKey = getModelCacheKey_(scopeTag);
   const errors = [];
-  const backoffMs = [5000, 12000];
-  const maxModels = Math.min(models.length, 5);
+  let saw429Or503 = false;
+
+  let models = [];
+  try {
+    models = getAvailableModels_(apiKey, false, sortMode, scopeTag);
+  } catch (listErr) {
+    const safeListMsg = maskApiKeyUrl_(listErr && listErr.message ? listErr.message : listErr, secretKeys);
+    if (/HTTP\s*(429|503)|\b429\b|\b503\b/.test(safeListMsg)) {
+      saw429Or503 = true;
+    }
+    Logger.log('[Gemini][' + scopeTag + '] ' + safeListMsg);
+    errors.push('[' + scopeTag + ':list] ' + safeListMsg);
+    return { ok: false, data: null, errors: errors, saw429Or503: saw429Or503 };
+  }
+
+  const backoffMs = allowBackoff ? [5000, 12000] : [];
+  const maxModels = Math.min(models.length, maxModelsLimit);
 
   const previewModels = [];
   for (let p = 0; p < maxModels; p++) {
     previewModels.push(models[p]);
   }
-  Logger.log('[Gemini] TIER_MODE=' + tierMode + '，候選模型順序：' + previewModels.join(' -> '));
+  Logger.log('[Gemini][' + scopeTag + '] 候選模型順序（排序=' + sortMode + '）：' + previewModels.join(' -> '));
 
   for (let i = 0; i < maxModels; i++) {
     const model = models[i];
@@ -341,15 +414,27 @@ function callGemini_(prompt, expectJson = true, profileMap = null) {
     };
 
     for (let attempt = 0; attempt <= backoffMs.length; attempt++) {
-      Logger.log('[Gemini] 嘗試模型 (' + (i + 1) + '/' + maxModels + ')：' + model + '（第 ' + (attempt + 1) + ' 次）');
-      const res = UrlFetchApp.fetch(url, {
-        method: 'post',
-        contentType: 'application/json',
-        payload: JSON.stringify(payload),
-        muteHttpExceptions: true
-      });
+      Logger.log('[Gemini][' + scopeTag + '] 嘗試模型 (' + (i + 1) + '/' + maxModels + ')：' + model + '（第 ' + (attempt + 1) + ' 次）');
+      let res;
+      try {
+        res = UrlFetchApp.fetch(url, {
+          method: 'post',
+          contentType: 'application/json',
+          payload: JSON.stringify(payload),
+          muteHttpExceptions: true
+        });
+      } catch (fetchErr) {
+        const safeFetchErr = maskApiKeyUrl_(fetchErr && fetchErr.message ? fetchErr.message : fetchErr, secretKeys);
+        Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 連線例外：' + safeFetchErr);
+        errors.push('[' + scopeTag + ':' + model + '] ' + safeFetchErr);
+        break;
+      }
+
       const code = res.getResponseCode();
-      Logger.log('[Gemini] 模型 ' + model + ' 回應 HTTP ' + code);
+      Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 回應 HTTP ' + code);
+      if (code === 429 || code === 503) {
+        saw429Or503 = true;
+      }
 
       const rawText = res.getContentText();
       let json = {};
@@ -361,45 +446,98 @@ function callGemini_(prompt, expectJson = true, profileMap = null) {
 
       if (code === 200 && json.candidates && json.candidates[0]) {
         const text = json.candidates[0].content.parts[0].text;
-        if (!expectJson) return text;
+        if (!expectJson) return { ok: true, data: text, errors: errors, saw429Or503: saw429Or503 };
         try {
-          return JSON.parse(text);
+          return { ok: true, data: JSON.parse(text), errors: errors, saw429Or503: saw429Or503 };
         } catch (parseErr) {
-          Logger.log('[Gemini] 模型 ' + model + ' JSON 解析失敗，切換備援模型：' + parseErr.message);
-          errors.push('[' + model + '] JSON 解析失敗：' + parseErr.message);
+          Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' JSON 解析失敗，切換備援模型：' + parseErr.message);
+          errors.push('[' + scopeTag + ':' + model + '] JSON 解析失敗：' + parseErr.message);
           break;
         }
       }
 
-      const errMsg = json.error ? json.error.message : ('HTTP ' + code);
+      const rawErrMsg = json.error ? json.error.message : ('HTTP ' + code);
+      const errMsg = maskApiKeyUrl_(rawErrMsg, secretKeys);
       if (code === 400 && errMsg.toLowerCase().indexOf('api key') !== -1) {
-        throw new Error(errMsg);
+        Logger.log('[Gemini][' + scopeTag + '] 金鑰無效（HTTP 400）：' + errMsg);
+        errors.push('[' + scopeTag + ':' + model + '] ' + errMsg);
+        return { ok: false, data: null, errors: errors, saw429Or503: saw429Or503, invalidKey: true };
       }
 
       const isTierLimit = (code === 402 || code === 403 ||
         (code === 429 && /billing|limit:\s*0|not enabled/i.test(errMsg)));
       if (isTierLimit) {
         const cleanErr = String(errMsg || '').replace(/\s+/g, ' ').slice(0, 250);
-        Logger.log('[Gemini] 模型 ' + model + ' 權限或帳單額度受限（HTTP ' + code + '），立即降級切換下一個備援模型。原因：' + cleanErr);
-        errors.push('[' + model + '] ' + errMsg);
+        Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 權限或帳單額度受限（HTTP ' + code + '），立即切換備援模型。原因：' + cleanErr);
+        errors.push('[' + scopeTag + ':' + model + '] ' + errMsg);
         break;
       }
 
       const isTransientCode = (code === 429 || code === 500 || code === 502 || code === 503 || code === 504);
       if (isTransientCode && attempt < backoffMs.length) {
-        Logger.log('[Gemini] 模型 ' + model + ' 遇暫時性錯誤（HTTP ' + code + '），等待 ' + (backoffMs[attempt] / 1000) + ' 秒後重試...');
+        Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 遇暫時性錯誤（HTTP ' + code + '），等待 ' + (backoffMs[attempt] / 1000) + ' 秒後重試...');
         Utilities.sleep(backoffMs[attempt]);
         continue;
       }
 
-      Logger.log('[Gemini] 模型 ' + model + ' 失敗，順延切換下一個備援模型：' + errMsg);
-      errors.push('[' + model + '] ' + errMsg);
+      Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 失敗，順延切換下一個備援模型：' + errMsg);
+      errors.push('[' + scopeTag + ':' + model + '] ' + errMsg);
       break;
     }
-    Utilities.sleep(1500);
+    if (i < maxModels - 1) {
+      Utilities.sleep(1500);
+    }
   }
-  CacheService.getScriptCache().remove('ACTIVE_GEMINI_MODELS_V2');
-  throw new Error('所有備援模型皆暫時無法使用：\n' + errors.join('\n'));
+
+  CacheService.getScriptCache().remove(cacheKey);
+  return { ok: false, data: null, errors: errors, saw429Or503: saw429Or503 };
+}
+
+function callGemini_(prompt, expectJson = true, profileMap = null, taskOptions = null) {
+  const cfg = getGeminiConfig_();
+  if (!cfg.freeKey && !cfg.paidKey) {
+    throw new Error('請先在「專案設定 > 指令碼屬性」新增 GEMINI_API_KEY_FREE（亦向下相容舊鍵 GEMINI_API_KEY）');
+  }
+
+  const tierMode = getTierMode_(profileMap);
+  const preferPaid = shouldPreferPaidForTask_(tierMode, taskOptions);
+  const allErrors = [];
+  let paidAlreadyTried = false;
+
+  if (preferPaid && cfg.paidKey) {
+    Logger.log('[Gemini] 任務判定優先使用付費金鑰（TIER_MODE=' + tierMode + '）');
+    paidAlreadyTried = true;
+    const paidRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 2, false, cfg.secrets);
+    if (paidRes.ok) return paidRes.data;
+    for (let pe = 0; pe < paidRes.errors.length; pe++) {
+      allErrors.push(paidRes.errors[pe]);
+    }
+    if (cfg.freeKey) {
+      Logger.log('[Gemini] 付費金鑰無法完成任務，無縫退回免費金鑰流程。');
+    }
+  }
+
+  if (cfg.freeKey) {
+    Logger.log('[Gemini] 啟動免費金鑰動態輪巡（TIER_MODE=' + tierMode + '）');
+    const freeRes = callGeminiWithKey_(cfg.freeKey, 'FREE', 'FREE', prompt, expectJson, 5, true, cfg.secrets);
+    if (freeRes.ok) return freeRes.data;
+    for (let fe = 0; fe < freeRes.errors.length; fe++) {
+      allErrors.push(freeRes.errors[fe]);
+    }
+
+    if (tierMode !== 'FREE' && !paidAlreadyTried && freeRes.saw429Or503 && cfg.usePaidFallback && cfg.hasDistinctPaidKey) {
+      Logger.log('[Gemini] 免費金鑰遇 HTTP 429/503 且 USE_PAID_FALLBACK=true，改用付費金鑰動態挑模型重試最多 1 次。');
+      const fbRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 1, false, cfg.secrets);
+      if (fbRes.ok) return fbRes.data;
+      for (let fbe = 0; fbe < fbRes.errors.length; fbe++) {
+        allErrors.push(fbRes.errors[fbe]);
+      }
+    }
+  } else {
+    allErrors.push('尚未設定免費金鑰 GEMINI_API_KEY_FREE，無法退回免費備援流程');
+  }
+
+  throw new Error(maskApiKeyUrl_('所有可用 Gemini 模型皆暫時無法使用：\n' + allErrors.join('\n'), cfg.secrets));
 }
 
 function md5Hex_(text) {
