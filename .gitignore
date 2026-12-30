@@ -17,6 +17,7 @@ SPEC.md
 TODO.md
 AGENTS.md
 程式碼.js
+scripts/
 
 # 套件與本地測試暫存檔
 node_modules/

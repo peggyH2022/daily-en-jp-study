@@ -248,6 +248,30 @@ function escapeHtml_(text) {
     .replace(/'/g, '&#39;');
 }
 
+function escapeHtmlWithBr_(text) {
+  return escapeHtml_(text).replace(/\r?\n/g, '<br>');
+}
+
+function validateQuizItem_(item, label) {
+  if (!item || typeof item !== 'object') return label + ' 缺少題目物件';
+  if (!String(item.question || '').trim()) return label + ' 缺少題幹 question';
+  if (!Array.isArray(item.options) || item.options.length < 2) return label + ' 選項不足 2 個';
+  const ans = String(item.answer || '').trim().charAt(0).toUpperCase();
+  if (ans !== 'A' && ans !== 'B' && ans !== 'C' && ans !== 'D') return label + ' 答案格式不合法';
+  return '';
+}
+
+function validateLessonSchema_(lesson) {
+  if (!lesson || typeof lesson !== 'object') return '回傳非 JSON 物件';
+  if (!String(lesson.jp_sentence || '').trim()) return '缺少 jp_sentence';
+  if (!String(lesson.en_sentence || '').trim()) return '缺少 en_sentence';
+  const q1Err = validateQuizItem_(lesson.quiz_1_jp, 'quiz_1_jp');
+  if (q1Err) return q1Err;
+  const q2Err = validateQuizItem_(lesson.quiz_2_en, 'quiz_2_en');
+  if (q2Err) return q2Err;
+  return '';
+}
+
 function sortModelsByTier_(modelNames, tierMode) {
   const mode = tierMode || 'AUTO';
   const list = [];
@@ -377,7 +401,7 @@ function getAvailableModels_(apiKey, forceRefresh = false, tierMode = null, keyS
   return sortModelsByTier_(modelList, mode);
 }
 
-function callGeminiWithKey_(apiKey, keyScope, sortMode, prompt, expectJson, maxModelsLimit, allowBackoff, secretKeys) {
+function callGeminiWithKey_(apiKey, keyScope, sortMode, prompt, expectJson, maxModelsLimit, allowBackoff, secretKeys, validator) {
   const scopeTag = (String(keyScope || 'FREE').toUpperCase() === 'PAID') ? 'PAID' : 'FREE';
   const cacheKey = getModelCacheKey_(scopeTag);
   const errors = [];
@@ -447,13 +471,23 @@ function callGeminiWithKey_(apiKey, keyScope, sortMode, prompt, expectJson, maxM
       if (code === 200 && json.candidates && json.candidates[0]) {
         const text = json.candidates[0].content.parts[0].text;
         if (!expectJson) return { ok: true, data: text, errors: errors, saw429Or503: saw429Or503 };
+        let parsedJson;
         try {
-          return { ok: true, data: JSON.parse(text), errors: errors, saw429Or503: saw429Or503 };
+          parsedJson = JSON.parse(text);
         } catch (parseErr) {
           Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' JSON 解析失敗，切換備援模型：' + parseErr.message);
           errors.push('[' + scopeTag + ':' + model + '] JSON 解析失敗：' + parseErr.message);
           break;
         }
+        if (typeof validator === 'function') {
+          const schemaErr = validator(parsedJson);
+          if (schemaErr) {
+            Logger.log('[Gemini][' + scopeTag + '] 模型 ' + model + ' 回傳欄位不完整，切換備援模型：' + schemaErr);
+            errors.push('[' + scopeTag + ':' + model + '] 欄位驗證失敗：' + schemaErr);
+            break;
+          }
+        }
+        return { ok: true, data: parsedJson, errors: errors, saw429Or503: saw429Or503 };
       }
 
       const rawErrMsg = json.error ? json.error.message : ('HTTP ' + code);
@@ -501,13 +535,14 @@ function callGemini_(prompt, expectJson = true, profileMap = null, taskOptions =
 
   const tierMode = getTierMode_(profileMap);
   const preferPaid = shouldPreferPaidForTask_(tierMode, taskOptions);
+  const validator = (taskOptions && typeof taskOptions.validator === 'function') ? taskOptions.validator : null;
   const allErrors = [];
   let paidAlreadyTried = false;
 
   if (preferPaid && cfg.paidKey) {
     Logger.log('[Gemini] 任務判定優先使用付費金鑰（TIER_MODE=' + tierMode + '）');
     paidAlreadyTried = true;
-    const paidRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 2, false, cfg.secrets);
+    const paidRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 2, false, cfg.secrets, validator);
     if (paidRes.ok) return paidRes.data;
     for (let pe = 0; pe < paidRes.errors.length; pe++) {
       allErrors.push(paidRes.errors[pe]);
@@ -519,7 +554,7 @@ function callGemini_(prompt, expectJson = true, profileMap = null, taskOptions =
 
   if (cfg.freeKey) {
     Logger.log('[Gemini] 啟動免費金鑰動態輪巡（TIER_MODE=' + tierMode + '）');
-    const freeRes = callGeminiWithKey_(cfg.freeKey, 'FREE', 'FREE', prompt, expectJson, 5, true, cfg.secrets);
+    const freeRes = callGeminiWithKey_(cfg.freeKey, 'FREE', 'FREE', prompt, expectJson, 5, true, cfg.secrets, validator);
     if (freeRes.ok) return freeRes.data;
     for (let fe = 0; fe < freeRes.errors.length; fe++) {
       allErrors.push(freeRes.errors[fe]);
@@ -527,7 +562,7 @@ function callGemini_(prompt, expectJson = true, profileMap = null, taskOptions =
 
     if (tierMode !== 'FREE' && !paidAlreadyTried && freeRes.saw429Or503 && cfg.usePaidFallback && cfg.hasDistinctPaidKey) {
       Logger.log('[Gemini] 免費金鑰遇 HTTP 429/503 且 USE_PAID_FALLBACK=true，改用付費金鑰動態挑模型重試最多 1 次。');
-      const fbRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 1, false, cfg.secrets);
+      const fbRes = callGeminiWithKey_(cfg.paidKey, 'PAID', 'PRO', prompt, expectJson, 1, false, cfg.secrets, validator);
       if (fbRes.ok) return fbRes.data;
       for (let fbe = 0; fbe < fbRes.errors.length; fbe++) {
         allErrors.push(fbRes.errors[fbe]);
@@ -620,10 +655,10 @@ function synthesizeSpeech_(text, lang, speedMode, profileMap) {
         return { fallback: false, audioContent: json.audioContent, mimeType: 'audio/mpeg', source: 'cloud-tts' };
       }
     }
-    Logger.log('[TTS] Cloud TTS 呼叫失敗（HTTP ' + code + '），自動降級瀏覽器語音：' + rawText.slice(0, 200));
+    Logger.log('[TTS] Cloud TTS 呼叫失敗（HTTP ' + code + '），自動降級瀏覽器語音：' + maskApiKeyUrl_(rawText.slice(0, 200), [ttsKey]));
     return { fallback: true, reason: 'HTTP_' + code };
   } catch (err) {
-    Logger.log('[TTS] Cloud TTS 發生例外，自動降級瀏覽器語音：' + err.message);
+    Logger.log('[TTS] Cloud TTS 發生例外，自動降級瀏覽器語音：' + maskApiKeyUrl_(err && err.message ? err.message : err, [ttsKey]));
     return { fallback: true, reason: 'EXCEPTION' };
   }
 }
@@ -730,6 +765,119 @@ function setupDailyTrigger() {
   Logger.log('[Trigger] 已重建單一主觸發器：每天 ' + sendHour + ':00-' + ((sendHour + 1) % 24) + ':00 (Asia/Taipei) 執行 sendDailyLesson。');
 }
 
+function selectDueReview_(logs, todayStr) {
+  let best = null;
+  for (let i = 1; i < logs.length; i++) {
+    const jpText = logs[i][4];
+    if (!jpText) continue;
+    const status = String(logs[i][13] || '').trim();
+    if (status === 'Mastered') continue;
+    const nextReview = logs[i][11]
+      ? (logs[i][11] instanceof Date
+        ? Utilities.formatDate(logs[i][11], 'Asia/Taipei', 'yyyy-MM-dd')
+        : String(logs[i][11]).trim().slice(0, 10))
+      : '';
+    if (!nextReview || nextReview > todayStr) continue;
+
+    const isWeak = (String(logs[i][10] || '').trim() === '需複習') || (Number(logs[i][12] || 0) === 0);
+    const candidate = {
+      row: i + 1,
+      jp: stripFurigana_(jpText),
+      en: String(logs[i][6] || ''),
+      isWeak: isWeak,
+      nextReview: nextReview
+    };
+    if (!best) {
+      best = candidate;
+    } else if (candidate.isWeak !== best.isWeak) {
+      if (candidate.isWeak) best = candidate;
+    } else if (candidate.nextReview < best.nextReview) {
+      best = candidate;
+    }
+  }
+  return best ? { row: best.row, jp: best.jp, en: best.en } : null;
+}
+
+// 一鍵系統健檢（唯讀：不寫入工作表、不寄信、絕不印出金鑰與個人 Email 原文）
+function runHealthCheck() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  const profileSheet = ss ? ss.getSheetByName('User_Profile') : null;
+  const logSheet = ss ? ss.getSheetByName('Daily_Log') : null;
+  const topicsSheet = ss ? ss.getSheetByName('Topics') : null;
+  const profile = profileSheet ? getProfileMap_(profileSheet) : {};
+  const props = PropertiesService.getScriptProperties();
+
+  const geminiCfg = getGeminiConfig_();
+  const hasExplicitFree = Boolean(String(props.getProperty('GEMINI_API_KEY_FREE') || '').trim());
+  const hasLegacyKey = Boolean(String(props.getProperty('GEMINI_API_KEY') || '').trim());
+  const hasTtsKey = Boolean(String(props.getProperty('CLOUD_TTS_API_KEY') || '').trim());
+  const hasWebAppUrl = Boolean(String(props.getProperty('WEB_APP_URL') || '').trim());
+  const hasWebAppToken = Boolean(String(props.getProperty('WEB_APP_TOKEN') || '').trim());
+  const hasEmail = Boolean(profile['Recipient_Email'] && String(profile['Recipient_Email'].value || '').trim());
+
+  const tierMode = getTierMode_(profile);
+  const pauseLimit = getPausePendingLimit_(profile);
+  const levelCfg = getLevelConfig_(profile);
+
+  const logs = logSheet ? logSheet.getDataRange().getValues() : [];
+  const stats = logSheet ? getLearningStats_(logSheet, profile, logs) : null;
+  let pendingTail = 0;
+  for (let i = logs.length - 1; i >= 1; i--) {
+    if (!logs[i][0] && !logs[i][4]) continue;
+    if (String(logs[i][13] || '').trim() === 'Pending') {
+      pendingTail++;
+    } else {
+      break;
+    }
+  }
+  const isPaused = (pauseLimit > 0 && pendingTail >= pauseLimit);
+
+  let mainTriggerCount = 0;
+  let retryTriggerCount = 0;
+  const triggers = ScriptApp.getProjectTriggers();
+  for (let t = 0; t < triggers.length; t++) {
+    const fnName = triggers[t].getHandlerFunction();
+    if (fnName === 'sendDailyLesson') mainTriggerCount++;
+    if (fnName === 'retryDailyLesson') retryTriggerCount++;
+  }
+
+  const warnings = [];
+  if (!hasEmail) warnings.push('User_Profile 尚未設定 Recipient_Email');
+  if (!geminiCfg.freeKey) warnings.push('尚未設定 GEMINI_API_KEY_FREE');
+  if (hasExplicitFree && hasLegacyKey) warnings.push('舊鍵 GEMINI_API_KEY 仍存在，確認新鍵運作正常後可刪除');
+  if (geminiCfg.paidKey && !geminiCfg.hasDistinctPaidKey) warnings.push('GEMINI_API_KEY_PAID 與免費金鑰相同，備援將不生效');
+  if (!hasWebAppUrl) warnings.push('尚未設定 WEB_APP_URL');
+  if (mainTriggerCount === 0) warnings.push('缺少 sendDailyLesson 主觸發器，請執行 setupDailyTrigger() 重建');
+  if (mainTriggerCount > 1) warnings.push('偵測到 ' + mainTriggerCount + ' 個重複的 sendDailyLesson 觸發器，請執行 setupDailyTrigger() 清理');
+  if (!topicsSheet) warnings.push('找不到 Topics 分頁');
+
+  const lines = [
+    '=== 英日文每日一句系統健檢報告 ===',
+    '[工作表] User_Profile=' + (profileSheet ? 'OK' : '缺少') + ' | Daily_Log=' + (logSheet ? 'OK' : '缺少') + ' | Topics=' + (topicsSheet ? 'OK' : '缺少'),
+    '[設定] Recipient_Email=' + (hasEmail ? '已設定' : '未設定') + ' | TIER_MODE=' + tierMode + ' | Pause_If_Pending=' + pauseLimit + ' | Auto_Level=' + levelCfg.autoLevelEnabled,
+    '[金鑰] FREE=' + (hasExplicitFree ? '已設定' : (hasLegacyKey ? '沿用舊鍵' : '未設定')) +
+      ' | PAID=' + (geminiCfg.paidKey ? (geminiCfg.hasDistinctPaidKey ? '已設定(獨立)' : '與免費重複') : '未設定') +
+      ' | USE_PAID_FALLBACK=' + geminiCfg.usePaidFallback +
+      ' | CLOUD_TTS=' + (hasTtsKey ? '已設定' : '未設定'),
+    '[WebApp] WEB_APP_URL=' + (hasWebAppUrl ? '已設定' : '未設定') + ' | WEB_APP_TOKEN=' + (hasWebAppToken ? '已設定' : '未設定'),
+    '[學習進度] ' + (stats ? ('已學 ' + stats.totalLearned + ' 句 | 已畢業 ' + stats.masteredCount + ' 句 | JP ' + stats.jpLevel + ' (' + stats.jpProgress + '/' + stats.levelTarget + ') | EN ' + stats.enLevel + ' (' + stats.enProgress + '/' + stats.levelTarget + ') | 領域 ' + stats.topicProgress + '/' + stats.topicTarget) : '無資料'),
+    '[暫停狀態] 尾部未作答數=' + pendingTail + ' | 自動暫停中=' + (isPaused ? '是（完成作答後自動恢復）' : '否'),
+    '[觸發器] sendDailyLesson=' + mainTriggerCount + ' 個 | retryDailyLesson=' + retryTriggerCount + ' 個',
+    '[提醒] ' + (warnings.length > 0 ? warnings.join('；') : '一切正常，無異常項目！')
+  ];
+  for (let li = 0; li < lines.length; li++) {
+    Logger.log(lines[li]);
+  }
+  return {
+    ok: warnings.length === 0,
+    tierMode: tierMode,
+    isPaused: isPaused,
+    mainTriggerCount: mainTriggerCount,
+    retryTriggerCount: retryTriggerCount,
+    warnings: warnings
+  };
+}
+
 // 1. 每日晚上定時寄信（僅使用 MailApp，支援預覽模式、防重複與自動補跑）
 function sendDailyLesson(options) {
   const isPreview = Boolean(options && options.isPreview === true);
@@ -825,7 +973,7 @@ function sendDailyLessonCore_(options) {
   const weakPool = [];
   const weekdayPool = [];
   const seenWeeklyJp = {};
-  let dueReview = null;
+  const dueReview = selectDueReview_(logs, todayStr);
 
   for (let i = 1; i < logs.length; i++) {
     const jpText = logs[i][4];
@@ -834,13 +982,6 @@ function sendDailyLessonCore_(options) {
 
     if (i >= logs.length - 10 && jpText) {
       recentPairs.push(`${jpText}（${enText}）`);
-    }
-
-    const nextReview = logs[i][11]
-      ? Utilities.formatDate(new Date(logs[i][11]), 'Asia/Taipei', 'yyyy-MM-dd')
-      : '';
-    if (!dueReview && nextReview && nextReview <= todayStr && logs[i][13] !== 'Mastered') {
-      dueReview = { row: i + 1, jp: stripFurigana_(jpText), en: enText };
     }
 
     if (isSaturday && jpText && !seenWeeklyJp[jpText]) {
@@ -925,7 +1066,7 @@ ${hasWeeklyReview ? `- 今日為週六總複習日，請額外從以下「最不
   "sunday_review": ${hasWeeklyReview ? '[{"type": "文法或單字", "question": "週六總複習題目（共6題：3題文法、3題單字）", "options": ["A. 選項一", "B. 選項二", "C. 選項三", "D. 選項四"], "answer": "A", "explanation": "簡短解析"}]' : 'null'}
 }`;
 
-  const lesson = callGemini_(prompt, true, profile);
+  const lesson = callGemini_(prompt, true, profile, { validator: validateLessonSchema_ });
   const cleanJpSentence = stripFurigana_(lesson.jp_sentence);
   const weeklyReviewList = Array.isArray(lesson.sunday_review) ? lesson.sunday_review : null;
 
@@ -970,7 +1111,7 @@ ${hasWeeklyReview ? `- 今日為週六總複習日，請額外從以下「最不
   const diffBlock = lesson.grammar_diff
     ? `<div style="background: #fff8e1; padding: 14px; border-radius: 8px; border-left: 4px solid #f9ab00; margin-top: 16px;">
          <h3 style="margin: 0 0 6px 0; color: #b06000; font-size: 16px;">溫故知新：相似句型差異比較</h3>
-         <p style="margin: 0;">${lesson.grammar_diff}</p>
+         <p style="margin: 0;">${escapeHtmlWithBr_(lesson.grammar_diff)}</p>
        </div>`
     : '';
 
@@ -986,35 +1127,35 @@ ${hasWeeklyReview ? `- 今日為週六總複習日，請額外從以下「最不
   const ctaBlock = isPreview
     ? '<p style="color:#5f6368;background:#f1f3f4;padding:12px;border-radius:8px;font-size:14px;">[測試預覽模式] 此信件未寫入 Daily_Log，故不產生手機測驗作答連結，不會影響任何學習紀錄。</p>'
     : (quizLink
-        ? '<a href="' + quizLink + '" style="display:inline-block;background:#1a73e8;color:#ffffff;text-decoration:none;padding:14px 28px;border-radius:8px;font-size:16px;font-weight:bold;">進入手機版小測驗（一鍵作答）</a>'
+        ? '<a href="' + escapeHtml_(quizLink) + '" style="display:inline-block;background:#1a73e8;color:#ffffff;text-decoration:none;padding:14px 28px;border-radius:8px;font-size:16px;font-weight:bold;">進入手機版小測驗（一鍵作答）</a>'
         : '<p style="color:#d93025;">尚未取得測驗網頁連結，請檢查 WEB_APP_URL 屬性設定。</p>');
 
   const htmlBody = `<!DOCTYPE html>
 <html>
 <head><meta charset="UTF-8"></head>
 <body style="font-family: 'Noto Sans TC', Arial, sans-serif; max-width: 600px; margin: auto; line-height: 1.6; color: #222;">
-  <h2 style="color: #1a73e8; margin-bottom: 12px;">今晚的英日雙語一句（${topic}）</h2>
+  <h2 style="color: #1a73e8; margin-bottom: 12px;">今晚的英日雙語一句（${escapeHtml_(topic)}）</h2>
   <div style="background: #f8f9fa; padding: 16px; border-radius: 8px; border-left: 4px solid #1a73e8;">
     <p style="font-size: 18px; margin: 0;">
       <span style="background:#e8f0fe;color:#1967d2;padding:2px 6px;border-radius:4px;font-size:12px;font-weight:bold;margin-right:6px;">JP</span>
-      <b>${cleanJpSentence}</b>
+      <b>${escapeHtml_(cleanJpSentence)}</b>
     </p>
-    <p style="color: #555; margin: 4px 0 12px 0;">讀音：${lesson.jp_reading}</p>
+    <p style="color: #555; margin: 4px 0 12px 0;">讀音：${escapeHtml_(lesson.jp_reading)}</p>
     <p style="font-size: 17px; margin: 0;">
       <span style="background:#e6f4ea;color:#137333;padding:2px 6px;border-radius:4px;font-size:12px;font-weight:bold;margin-right:6px;">EN</span>
-      <b>${lesson.en_sentence}</b>
+      <b>${escapeHtml_(lesson.en_sentence)}</b>
     </p>
-    <p style="color: #555; margin: 4px 0 12px 0;">音標：${lesson.en_ipa}</p>
-    <p style="margin: 0; color: #0d652d;"><b>中文：</b>${lesson.zh_meaning}</p>
+    <p style="color: #555; margin: 4px 0 12px 0;">音標：${escapeHtml_(lesson.en_ipa)}</p>
+    <p style="margin: 0; color: #0d652d;"><b>中文：</b>${escapeHtml_(lesson.zh_meaning)}</p>
   </div>
 
   <h3 style="margin-top: 20px;">雙語對照（日文 AA ＝ 英文 BB）</h3>
-  <p>${lesson.aa_bb_note}</p>
+  <p>${escapeHtmlWithBr_(lesson.aa_bb_note)}</p>
 
   <h3>文法拆解</h3>
   <ul>
-    <li><b>日文文法：</b>${lesson.jp_grammar}</li>
-    <li><b>英文文法：</b>${lesson.en_grammar}</li>
+    <li><b>日文文法：</b>${escapeHtmlWithBr_(lesson.jp_grammar)}</li>
+    <li><b>英文文法：</b>${escapeHtmlWithBr_(lesson.en_grammar)}</li>
   </ul>
 
   ${diffBlock}
@@ -1049,8 +1190,8 @@ function testPreviewSaturdayLesson() {
   sendDailyLesson({ isPreview: true, forceSaturday: true });
 }
 
-function getLearningStats_(logSheet, profile) {
-  const logs = logSheet.getDataRange().getValues();
+function getLearningStats_(logSheet, profile, preloadedLogs) {
+  const logs = Array.isArray(preloadedLogs) ? preloadedLogs : logSheet.getDataRange().getValues();
   let totalLearned = 0;
   let masteredCount = 0;
   for (let i = 1; i < logs.length; i++) {
@@ -1079,9 +1220,9 @@ function getLearningStats_(logSheet, profile) {
   };
 }
 
-function getHistoryRecords_(logSheet, maxCount) {
+function getHistoryRecords_(logSheet, maxCount, preloadedLogs) {
   const limit = maxCount || 120;
-  const logs = logSheet.getDataRange().getValues();
+  const logs = Array.isArray(preloadedLogs) ? preloadedLogs : logSheet.getDataRange().getValues();
   const todayStr = Utilities.formatDate(new Date(), 'Asia/Taipei', 'yyyy-MM-dd');
   const records = [];
   for (let i = logs.length - 1; i >= 1 && records.length < limit; i--) {
@@ -1239,9 +1380,57 @@ function getClientTtsScript_() {
   ].join('\n');
 }
 
-function buildHistoryHtml_(logSheet, profile, token) {
-  const stats = getLearningStats_(logSheet, profile);
-  const records = getHistoryRecords_(logSheet, 120);
+function getCommonWebAppCss_() {
+  return [
+    '*, *::before, *::after { box-sizing: border-box; }',
+    'body {',
+    '  font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;',
+    '  background: #f4f6f8;',
+    '  margin: 0;',
+    '  padding: 12px 12px calc(28px + env(safe-area-inset-bottom));',
+    '  color: #222;',
+    '  -webkit-text-size-adjust: 100%;',
+    '}',
+    '.stats-bar {',
+    '  max-width: 560px;',
+    '  margin: 0 auto 12px;',
+    '  background: #e8f0fe;',
+    '  color: #1967d2;',
+    '  border-radius: 12px;',
+    '  padding: 10px 14px;',
+    '  font-size: 13px;',
+    '  font-weight: 600;',
+    '  display: flex;',
+    '  justify-content: space-between;',
+    '  align-items: center;',
+    '  gap: 8px;',
+    '  flex-wrap: wrap;',
+    '}',
+    '.nav-link {',
+    '  color: #1967d2;',
+    '  text-decoration: none;',
+    '  background: #fff;',
+    '  border: 1px solid #c6dafc;',
+    '  border-radius: 8px;',
+    '  padding: 5px 10px;',
+    '  font-size: 13px;',
+    '  font-weight: 700;',
+    '}',
+    '.card {',
+    '  max-width: 560px;',
+    '  margin: 0 auto 14px;',
+    '  background: #fff;',
+    '  border-radius: 14px;',
+    '  padding: 18px 16px;',
+    '  box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);',
+    '}'
+  ].join('\n');
+}
+
+function buildHistoryHtml_(logSheet, profile, token, preloadedLogs) {
+  const logs = Array.isArray(preloadedLogs) ? preloadedLogs : logSheet.getDataRange().getValues();
+  const stats = getLearningStats_(logSheet, profile, logs);
+  const records = getHistoryRecords_(logSheet, 120, logs);
   const baseUrl = getWebAppBaseUrl_();
   const latestQuizUrl = baseUrl ? (baseUrl + '?token=' + encodeURIComponent(token)) : '';
   const ttsEnabled = isCloudTtsEnabled_(profile);
@@ -1255,6 +1444,7 @@ function buildHistoryHtml_(logSheet, profile, token) {
     records: records
   }).replace(/</g, '\\u003c');
 
+  const commonCss = getCommonWebAppCss_();
   const ttsScript = getClientTtsScript_();
 
   const html = `<!DOCTYPE html>
@@ -1264,48 +1454,8 @@ function buildHistoryHtml_(logSheet, profile, token) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>歷史與錯題回顧</title>
   <style>
-    *, *::before, *::after { box-sizing: border-box; }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
-      background: #f4f6f8;
-      margin: 0;
-      padding: 12px 12px calc(28px + env(safe-area-inset-bottom));
-      color: #222;
-      -webkit-text-size-adjust: 100%;
-    }
-    .card {
-      max-width: 560px;
-      margin: 0 auto 14px;
-      background: #fff;
-      border-radius: 14px;
-      padding: 16px;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-    }
-    .stats-bar {
-      max-width: 560px;
-      margin: 0 auto 12px;
-      background: #e8f0fe;
-      color: #1967d2;
-      border-radius: 12px;
-      padding: 10px 14px;
-      font-size: 13px;
-      font-weight: 600;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .nav-link {
-      color: #1967d2;
-      text-decoration: none;
-      background: #fff;
-      border: 1px solid #c6dafc;
-      border-radius: 8px;
-      padding: 5px 10px;
-      font-size: 13px;
-      font-weight: 700;
-    }
+    ${commonCss}
+    .card { padding: 16px; }
     .tab-row {
       display: flex;
       gap: 8px;
@@ -1401,12 +1551,16 @@ function buildHistoryHtml_(logSheet, profile, token) {
     var DATA = ${payloadJson};
     ${ttsScript}
 
-    document.getElementById('stats-text').innerText =
-      '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
-    document.getElementById('level-stats-text').innerText =
-      'JP ' + DATA.stats.jpLevel + ' (' + DATA.stats.jpProgress + '/' + DATA.stats.levelTarget + ') ｜ EN ' +
-      DATA.stats.enLevel + ' (' + DATA.stats.enProgress + '/' + DATA.stats.levelTarget + ') ｜ 領域 ' +
-      DATA.stats.topicProgress + '/' + DATA.stats.topicTarget;
+    function renderTopStats(stats) {
+      if (!stats) return;
+      document.getElementById('stats-text').innerText =
+        '已學 ' + stats.totalLearned + ' 句 ｜ 已畢業 ' + stats.masteredCount + ' 句 ｜ 連續全對 ' + stats.consecutiveCorrect + ' 天';
+      document.getElementById('level-stats-text').innerText =
+        'JP ' + stats.jpLevel + ' (' + stats.jpProgress + '/' + stats.levelTarget + ') ｜ EN ' +
+        stats.enLevel + ' (' + stats.enProgress + '/' + stats.levelTarget + ') ｜ 領域 ' +
+        stats.topicProgress + '/' + stats.topicTarget;
+    }
+    renderTopStats(DATA.stats);
 
     if (DATA.latestQuizUrl) {
       var backEl = document.getElementById('back-link');
@@ -1582,11 +1736,12 @@ function doGet(e) {
   const topicsSheet = ss.getSheetByName('Topics');
   const profile = getProfileMap_(profileSheet);
 
+  const allLogs = logSheet.getDataRange().getValues();
   if (e.parameter.view === 'history') {
-    return buildHistoryHtml_(logSheet, profile, token);
+    return buildHistoryHtml_(logSheet, profile, token, allLogs);
   }
 
-  const lastRow = logSheet.getLastRow();
+  const lastRow = allLogs.length;
   if (lastRow < 2) {
     return HtmlService.createHtmlOutput('<h3>目前尚無測驗紀錄，請先產生每日一句。</h3>')
       .setTitle('今晚小測驗')
@@ -1595,7 +1750,7 @@ function doGet(e) {
 
   const requestedRow = Number(e.parameter.row) || lastRow;
   const rowIndex = (requestedRow >= 2 && requestedRow <= lastRow) ? requestedRow : lastRow;
-  const rowData = logSheet.getRange(rowIndex, 1, 1, 14).getValues()[0];
+  const rowData = allLogs[rowIndex - 1];
   const quizObj = JSON.parse(rowData[8]);
   const status = String(rowData[13] || '');
   const alreadyGraded = (status === 'Graded' || status === 'Mastered');
@@ -1606,7 +1761,7 @@ function doGet(e) {
     if (topicsData[i][1]) topicList.push(topicsData[i][1]);
   }
 
-  const stats = getLearningStats_(logSheet, profile);
+  const stats = getLearningStats_(logSheet, profile, allLogs);
   const baseUrl = getWebAppBaseUrl_();
   const historyUrl = baseUrl ? (baseUrl + '?view=history&token=' + encodeURIComponent(token)) : '';
   const ttsEnabled = isCloudTtsEnabled_(profile);
@@ -1630,6 +1785,7 @@ function doGet(e) {
     ttsEnabled: ttsEnabled
   }).replace(/</g, '\\u003c');
 
+  const commonCss = getCommonWebAppCss_();
   const ttsScript = getClientTtsScript_();
 
   const html = `<!DOCTYPE html>
@@ -1639,50 +1795,7 @@ function doGet(e) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>今晚小測驗</title>
   <style>
-    *, *::before, *::after {
-      box-sizing: border-box;
-    }
-    body {
-      font-family: -apple-system, BlinkMacSystemFont, "Noto Sans TC", sans-serif;
-      background: #f4f6f8;
-      margin: 0;
-      padding: 12px 12px calc(28px + env(safe-area-inset-bottom));
-      color: #222;
-      -webkit-text-size-adjust: 100%;
-    }
-    .stats-bar {
-      max-width: 560px;
-      margin: 0 auto 12px;
-      background: #e8f0fe;
-      color: #1967d2;
-      border-radius: 12px;
-      padding: 10px 14px;
-      font-size: 13px;
-      font-weight: 600;
-      display: flex;
-      justify-content: space-between;
-      align-items: center;
-      gap: 8px;
-      flex-wrap: wrap;
-    }
-    .nav-link {
-      color: #1967d2;
-      text-decoration: none;
-      background: #fff;
-      border: 1px solid #c6dafc;
-      border-radius: 8px;
-      padding: 5px 10px;
-      font-size: 13px;
-      font-weight: 700;
-    }
-    .card {
-      max-width: 560px;
-      margin: 0 auto 14px;
-      background: #fff;
-      border-radius: 14px;
-      padding: 18px 16px;
-      box-shadow: 0 2px 8px rgba(0, 0, 0, 0.06);
-    }
+    ${commonCss}
     h2 {
       margin: 0 0 6px;
       color: #1a73e8;
@@ -1863,12 +1976,16 @@ function doGet(e) {
 
     ${ttsScript}
 
-    document.getElementById('stats-text').innerText =
-      '已學 ' + DATA.stats.totalLearned + ' 句 ｜ 已畢業 ' + DATA.stats.masteredCount + ' 句 ｜ 連續全對 ' + DATA.stats.consecutiveCorrect + ' 天';
-    document.getElementById('level-stats-text').innerText =
-      'JP ' + DATA.stats.jpLevel + ' (' + DATA.stats.jpProgress + '/' + DATA.stats.levelTarget + ') ｜ EN ' +
-      DATA.stats.enLevel + ' (' + DATA.stats.enProgress + '/' + DATA.stats.levelTarget + ') ｜ 領域 ' +
-      DATA.stats.topicProgress + '/' + DATA.stats.topicTarget;
+    function renderTopStats(stats) {
+      if (!stats) return;
+      document.getElementById('stats-text').innerText =
+        '已學 ' + stats.totalLearned + ' 句 ｜ 已畢業 ' + stats.masteredCount + ' 句 ｜ 連續全對 ' + stats.consecutiveCorrect + ' 天';
+      document.getElementById('level-stats-text').innerText =
+        'JP ' + stats.jpLevel + ' (' + stats.jpProgress + '/' + stats.levelTarget + ') ｜ EN ' +
+        stats.enLevel + ' (' + stats.enProgress + '/' + stats.levelTarget + ') ｜ 領域 ' +
+        stats.topicProgress + '/' + stats.topicTarget;
+    }
+    renderTopStats(DATA.stats);
     if (DATA.historyUrl) {
       const hLink = document.getElementById('history-link');
       hLink.href = DATA.historyUrl;
@@ -2023,6 +2140,9 @@ function doGet(e) {
           document.getElementById('topic-card').style.display = 'none';
           document.getElementById('submit-card').style.display = 'none';
           document.getElementById('result-container').innerHTML = res.html;
+          if (res && res.updatedStats) {
+            renderTopStats(res.updatedStats);
+          }
           renderReviewDetails((res && res.studyNotes) ? res.studyNotes : DATA.studyNotes);
         })
         .withFailureHandler(err => {
@@ -2063,133 +2183,155 @@ function getNextReviewPlan_(currentCount, isCorrect) {
 function submitQuiz(payload) {
   if (!payload || payload.token !== getWebAppToken_()) throw new Error('驗證失敗');
 
-  const ss = SpreadsheetApp.getActiveSpreadsheet();
-  const logSheet = ss.getSheetByName('Daily_Log');
-  const profileSheet = ss.getSheetByName('User_Profile');
-  const profile = getProfileMap_(profileSheet);
-
-  const currentStatus = String(logSheet.getRange(payload.rowIndex, 14).getValue() || '');
-  const quizObj = JSON.parse(logSheet.getRange(payload.rowIndex, 9).getValue());
-  const studyNotes = quizObj.study_notes || null;
-  if (currentStatus === 'Graded' || currentStatus === 'Mastered') {
-    return {
-      html: '<div class="card"><div class="res-box ok"><b>此份測驗已完成批改</b><br>系統已略過重複送出，不會影響連續答對天數與複習紀錄。</div></div>',
-      studyNotes: studyNotes
-    };
+  const lock = LockService.getScriptLock();
+  if (!lock.tryLock(10000)) {
+    throw new Error('系統忙碌中，請稍候幾秒再試一次。');
   }
 
-  const checks = [
-    { key: 'q1', label: '題目 1（日文）', q: quizObj.q1 },
-    { key: 'q2', label: '題目 2（英文）', q: quizObj.q2 }
-  ];
-  if (quizObj.q_vocab) checks.push({ key: 'q_vocab', label: '題目 3（雙語單字）', q: quizObj.q_vocab });
-  if (quizObj.q3) checks.push({ key: 'q3', label: '複習題（舊句回顧）', q: quizObj.q3 });
-  if (Array.isArray(quizObj.sunday_review)) {
-    quizObj.sunday_review.forEach((sq, idx) => {
-      const typeTag = sq.type ? '（' + sq.type + '）' : '';
-      checks.push({ key: 'sr_' + idx, label: '週六總複習 ' + (idx + 1) + typeTag, q: sq });
-    });
-  }
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const logSheet = ss.getSheetByName('Daily_Log');
+    const profileSheet = ss.getSheetByName('User_Profile');
+    const profile = getProfileMap_(profileSheet);
 
-  let allCorrect = true;
-  let todayAllCorrect = true;
-  let q1Result = null;
-  let q2Result = null;
-  let q3Result = null;
-  let html = '<div class="card"><h2>批改結果</h2>';
-  const ansSummary = [];
-
-  checks.forEach(item => {
-    const userAns = (payload.answers[item.key] || '').toUpperCase();
-    const correctAns = (item.q.answer || '').trim().charAt(0).toUpperCase();
-    const isOk = userAns === correctAns;
-    if (!isOk) allCorrect = false;
-    if (item.key === 'q1') q1Result = isOk;
-    if (item.key === 'q2') q2Result = isOk;
-    if (item.key === 'q3') {
-      q3Result = isOk;
-    } else if (!isOk) {
-      todayAllCorrect = false;
+    const rowIndex = Number(payload.rowIndex);
+    const lastRow = logSheet.getLastRow();
+    if (!Number.isInteger(rowIndex) || rowIndex < 2 || rowIndex > lastRow) {
+      throw new Error('無效的題目列號');
     }
-    ansSummary.push(item.key + ':' + userAns + '(' + (isOk ? 'O' : 'X') + ')');
 
-    html += '<div class="res-box ' + (isOk ? 'ok' : 'bad') + '">' +
-      '<b>' + escapeHtml_(item.label) + '：' + (isOk ? '答對了！' : ('答錯囉（正確答案：' + escapeHtml_(correctAns) + '）')) + '</b><br>' +
-      '你的選擇：' + escapeHtml_(userAns) + '<br>' +
-      '解析：' + escapeHtml_(item.q.explanation) +
-      '</div>';
-  });
+    const rowSlice = logSheet.getRange(rowIndex, 9, 1, 6).getValues()[0];
+    const quizObj = JSON.parse(rowSlice[0]);
+    const currentReviewCount = Number(rowSlice[4] || 0);
+    const currentStatus = String(rowSlice[5] || '');
+    const studyNotes = quizObj.study_notes || null;
+    if (currentStatus === 'Graded' || currentStatus === 'Mastered') {
+      return {
+        html: '<div class="card"><div class="res-box ok"><b>此份測驗已完成批改</b><br>系統已略過重複送出，不會影響連續答對天數與複習紀錄。</div></div>',
+        studyNotes: studyNotes
+      };
+    }
 
-  const currentReviewCount = Number(logSheet.getRange(payload.rowIndex, 13).getValue() || 0);
-  const todayPlan = getNextReviewPlan_(currentReviewCount, todayAllCorrect);
-  let todayNextStr = '';
-  if (todayPlan.status !== 'Mastered') {
-    const nextDate = new Date();
-    nextDate.setDate(nextDate.getDate() + todayPlan.days);
-    todayNextStr = Utilities.formatDate(nextDate, 'Asia/Taipei', 'yyyy-MM-dd');
-  }
-  logSheet.getRange(payload.rowIndex, 10).setValue(ansSummary.join(', '));
-  logSheet.getRange(payload.rowIndex, 11).setValue(allCorrect ? '正確' : '需複習');
-  logSheet.getRange(payload.rowIndex, 12).setValue(todayNextStr);
-  logSheet.getRange(payload.rowIndex, 13).setValue(todayPlan.nextCount);
-  logSheet.getRange(payload.rowIndex, 14).setValue(todayPlan.status);
-  html += '<div class="res-box ' + (todayAllCorrect ? 'ok' : 'bad') + '">今日句子下次排程：<b>' + escapeHtml_(todayPlan.label) + '</b></div>';
+    const checks = [
+      { key: 'q1', label: '題目 1（日文）', q: quizObj.q1 },
+      { key: 'q2', label: '題目 2（英文）', q: quizObj.q2 }
+    ];
+    if (quizObj.q_vocab) checks.push({ key: 'q_vocab', label: '題目 3（雙語單字）', q: quizObj.q_vocab });
+    if (quizObj.q3) checks.push({ key: 'q3', label: '複習題（舊句回顧）', q: quizObj.q3 });
+    if (Array.isArray(quizObj.sunday_review)) {
+      quizObj.sunday_review.forEach((sq, idx) => {
+        const typeTag = sq.type ? '（' + sq.type + '）' : '';
+        checks.push({ key: 'sr_' + idx, label: '週六總複習 ' + (idx + 1) + typeTag, q: sq });
+      });
+    }
 
-  const q3Row = Number(quizObj.q3_source_row || 0);
-  if (q3Row > 1 && q3Row !== Number(payload.rowIndex) && q3Result !== null) {
-    const oldStatus = String(logSheet.getRange(q3Row, 14).getValue() || '');
-    if (oldStatus !== 'Mastered') {
-      const oldCount = Number(logSheet.getRange(q3Row, 13).getValue() || 0);
-      const oldPlan = getNextReviewPlan_(oldCount, q3Result);
-      let oldNextStr = '';
-      if (oldPlan.status !== 'Mastered') {
-        const oldNextDate = new Date();
-        oldNextDate.setDate(oldNextDate.getDate() + oldPlan.days);
-        oldNextStr = Utilities.formatDate(oldNextDate, 'Asia/Taipei', 'yyyy-MM-dd');
+    let allCorrect = true;
+    let todayAllCorrect = true;
+    let q1Result = null;
+    let q2Result = null;
+    let q3Result = null;
+    let html = '<div class="card"><h2>批改結果</h2>';
+    const ansSummary = [];
+
+    checks.forEach(item => {
+      const userAns = (payload.answers[item.key] || '').toUpperCase();
+      const correctAns = (item.q.answer || '').trim().charAt(0).toUpperCase();
+      const isOk = userAns === correctAns;
+      if (!isOk) allCorrect = false;
+      if (item.key === 'q1') q1Result = isOk;
+      if (item.key === 'q2') q2Result = isOk;
+      if (item.key === 'q3') {
+        q3Result = isOk;
+      } else if (!isOk) {
+        todayAllCorrect = false;
       }
-      logSheet.getRange(q3Row, 12).setValue(oldNextStr);
-      logSheet.getRange(q3Row, 13).setValue(oldPlan.nextCount);
-      logSheet.getRange(q3Row, 14).setValue(oldPlan.status);
-      html += '<div class="res-box ' + (q3Result ? 'ok' : 'bad') + '">舊句複習進度已更新：<b>' + escapeHtml_(oldPlan.label) + '</b></div>';
+      ansSummary.push(item.key + ':' + userAns + '(' + (isOk ? 'O' : 'X') + ')');
+
+      html += '<div class="res-box ' + (isOk ? 'ok' : 'bad') + '">' +
+        '<b>' + escapeHtml_(item.label) + '：' + (isOk ? '答對了！' : ('答錯囉（正確答案：' + escapeHtml_(correctAns) + '）')) + '</b><br>' +
+        '你的選擇：' + escapeHtml_(userAns) + '<br>' +
+        '解析：' + escapeHtml_(item.q.explanation) +
+        '</div>';
+    });
+
+    const todayPlan = getNextReviewPlan_(currentReviewCount, todayAllCorrect);
+    let todayNextStr = '';
+    if (todayPlan.status !== 'Mastered') {
+      const nextDate = new Date();
+      nextDate.setDate(nextDate.getDate() + todayPlan.days);
+      todayNextStr = Utilities.formatDate(nextDate, 'Asia/Taipei', 'yyyy-MM-dd');
     }
-  }
+    logSheet.getRange(rowIndex, 10, 1, 5).setValues([[
+      ansSummary.join(', '),
+      allCorrect ? '正確' : '需複習',
+      todayNextStr,
+      todayPlan.nextCount,
+      todayPlan.status
+    ]]);
+    html += '<div class="res-box ' + (todayAllCorrect ? 'ok' : 'bad') + '">今日句子下次排程：<b>' + escapeHtml_(todayPlan.label) + '</b></div>';
 
-  let streak = Number(profile['Consecutive_Correct'].value || 0);
-  streak = allCorrect ? streak + 1 : 0;
-  if (streak >= 5) {
-    streak = 0;
-    html += '<div class="res-box ok"><b>恭喜你連續 5 天全對！</b>學習節奏很穩，系統正持續累積你的英日升級進度！</div>';
-  }
-  setProfileValue_(profileSheet, profile, 'Consecutive_Correct', streak);
-
-  const levelCfg = getLevelConfig_(profile);
-  if (q1Result !== null) {
-    const jpNotice = updateLanguageProgression_(profileSheet, profile, 'JP', q1Result, levelCfg);
-    if (jpNotice) {
-      html += '<div class="res-box ' + jpNotice.type + '"><b>' + escapeHtml_(jpNotice.message) + '</b></div>';
+    const q3Row = Number(quizObj.q3_source_row || 0);
+    if (Number.isInteger(q3Row) && q3Row >= 2 && q3Row <= lastRow && q3Row !== rowIndex && q3Result !== null) {
+      const oldSlice = logSheet.getRange(q3Row, 13, 1, 2).getValues()[0];
+      const oldCount = Number(oldSlice[0] || 0);
+      const oldStatus = String(oldSlice[1] || '');
+      if (oldStatus !== 'Mastered') {
+        const oldPlan = getNextReviewPlan_(oldCount, q3Result);
+        let oldNextStr = '';
+        if (oldPlan.status !== 'Mastered') {
+          const oldNextDate = new Date();
+          oldNextDate.setDate(oldNextDate.getDate() + oldPlan.days);
+          oldNextStr = Utilities.formatDate(oldNextDate, 'Asia/Taipei', 'yyyy-MM-dd');
+        }
+        logSheet.getRange(q3Row, 12, 1, 3).setValues([[
+          oldNextStr,
+          oldPlan.nextCount,
+          oldPlan.status
+        ]]);
+        html += '<div class="res-box ' + (q3Result ? 'ok' : 'bad') + '">舊句複習進度已更新：<b>' + escapeHtml_(oldPlan.label) + '</b></div>';
+      }
     }
-  }
-  if (q2Result !== null) {
-    const enNotice = updateLanguageProgression_(profileSheet, profile, 'EN', q2Result, levelCfg);
-    if (enNotice) {
-      html += '<div class="res-box ' + enNotice.type + '"><b>' + escapeHtml_(enNotice.message) + '</b></div>';
+
+    let streak = Number(profile['Consecutive_Correct'].value || 0);
+    streak = allCorrect ? streak + 1 : 0;
+    if (streak >= 5) {
+      streak = 0;
+      html += '<div class="res-box ok"><b>恭喜你連續 5 天全對！</b>學習節奏很穩，系統正持續累積你的英日升級進度！</div>';
     }
+    setProfileValue_(profileSheet, profile, 'Consecutive_Correct', streak);
+
+    const levelCfg = getLevelConfig_(profile);
+    if (q1Result !== null) {
+      const jpNotice = updateLanguageProgression_(profileSheet, profile, 'JP', q1Result, levelCfg);
+      if (jpNotice) {
+        html += '<div class="res-box ' + jpNotice.type + '"><b>' + escapeHtml_(jpNotice.message) + '</b></div>';
+      }
+    }
+    if (q2Result !== null) {
+      const enNotice = updateLanguageProgression_(profileSheet, profile, 'EN', q2Result, levelCfg);
+      if (enNotice) {
+        html += '<div class="res-box ' + enNotice.type + '"><b>' + escapeHtml_(enNotice.message) + '</b></div>';
+      }
+    }
+
+    const topicNotice = updateTopicRotation_(ss, profileSheet, profile, payload.newTopic, levelCfg);
+    if (topicNotice) {
+      html += '<div class="res-box ' + topicNotice.type + '"><b>' + escapeHtml_(topicNotice.message) + '</b></div>';
+    }
+
+    const jpNowProg = (profile['JP_Progress'] && profile['JP_Progress'].value !== '') ? Number(profile['JP_Progress'].value) : 0;
+    const enNowProg = (profile['EN_Progress'] && profile['EN_Progress'].value !== '') ? Number(profile['EN_Progress'].value) : 0;
+    const topicNowProg = (profile['Topic_Progress'] && profile['Topic_Progress'].value !== '') ? Number(profile['Topic_Progress'].value) : 0;
+    const jpNowLvl = (profile['JP_Level'] && profile['JP_Level'].value) ? String(profile['JP_Level'].value) : '';
+    const enNowLvl = (profile['EN_Level'] && profile['EN_Level'].value) ? String(profile['EN_Level'].value) : '';
+    html += '<div class="res-box ok">目前等級與領域進度：<b>JP ' + escapeHtml_(jpNowLvl) + ' (' + jpNowProg + '/' + levelCfg.target + ')</b> ｜ <b>EN ' + escapeHtml_(enNowLvl) + ' (' + enNowProg + '/' + levelCfg.target + ')</b> ｜ 領域 <b>' + topicNowProg + '/' + levelCfg.topicRotate + '</b></div>';
+
+    html += '</div>';
+    const updatedStats = getLearningStats_(logSheet, profile);
+    return { html: html, studyNotes: studyNotes, updatedStats: updatedStats };
+  } finally {
+    lock.releaseLock();
   }
-
-  const topicNotice = updateTopicRotation_(ss, profileSheet, profile, payload.newTopic, levelCfg);
-  if (topicNotice) {
-    html += '<div class="res-box ' + topicNotice.type + '"><b>' + escapeHtml_(topicNotice.message) + '</b></div>';
-  }
-
-  const jpNowProg = (profile['JP_Progress'] && profile['JP_Progress'].value !== '') ? Number(profile['JP_Progress'].value) : 0;
-  const enNowProg = (profile['EN_Progress'] && profile['EN_Progress'].value !== '') ? Number(profile['EN_Progress'].value) : 0;
-  const topicNowProg = (profile['Topic_Progress'] && profile['Topic_Progress'].value !== '') ? Number(profile['Topic_Progress'].value) : 0;
-  const jpNowLvl = (profile['JP_Level'] && profile['JP_Level'].value) ? String(profile['JP_Level'].value) : '';
-  const enNowLvl = (profile['EN_Level'] && profile['EN_Level'].value) ? String(profile['EN_Level'].value) : '';
-  html += '<div class="res-box ok">目前等級與領域進度：<b>JP ' + escapeHtml_(jpNowLvl) + ' (' + jpNowProg + '/' + levelCfg.target + ')</b> ｜ <b>EN ' + escapeHtml_(enNowLvl) + ' (' + enNowProg + '/' + levelCfg.target + ')</b> ｜ 領域 <b>' + topicNowProg + '/' + levelCfg.topicRotate + '</b></div>';
-
-  html += '</div>';
-  return { html: html, studyNotes: studyNotes };
 }
 
 
