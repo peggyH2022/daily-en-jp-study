@@ -209,7 +209,132 @@ function getWebAppBaseUrl_() {
     || '';
 }
 
+function parseCentralTierValue_(rawVal) {
+  const s = String(rawVal || '').trim().toUpperCase();
+  if (s === 'FREE' || s === 'PRO' || s === 'AUTO') return s;
+  return '';
+}
+
+function parseCentralBoolValue_(rawVal) {
+  if (rawVal === true) return true;
+  if (rawVal === false) return false;
+  const s = String(rawVal === null || rawVal === undefined ? '' : rawVal).trim().toLowerCase();
+  if (s === 'true' || s === '1' || s === 'yes' || s === 'on') return true;
+  if (s === 'false' || s === '0' || s === 'no' || s === 'off') return false;
+  return null;
+}
+
+function resolveCentralTierPayload_(payload, projectKey) {
+  if (!payload || typeof payload !== 'object') return null;
+  const globalCfg = (payload.global && typeof payload.global === 'object') ? payload.global : {};
+  const projects = (payload.projects && typeof payload.projects === 'object') ? payload.projects : {};
+  const projCfg = (projects[projectKey] && typeof projects[projectKey] === 'object') ? projects[projectKey] : {};
+
+  let resolvedMode = '';
+  const projModeRaw = String(projCfg.tier_mode || '').trim().toUpperCase();
+  if (projModeRaw && projModeRaw !== 'INHERIT') {
+    resolvedMode = parseCentralTierValue_(projModeRaw) || 'FREE';
+  } else {
+    const globalModeRaw = String(globalCfg.tier_mode || '').trim().toUpperCase();
+    resolvedMode = parseCentralTierValue_(globalModeRaw) || 'FREE';
+  }
+
+  let resolvedFallback = false;
+  const projFbRaw = projCfg.use_paid_fallback;
+  const projFbUpper = String(projFbRaw === null || projFbRaw === undefined ? '' : projFbRaw).trim().toUpperCase();
+  if (projFbUpper && projFbUpper !== 'INHERIT') {
+    const parsedProjFb = parseCentralBoolValue_(projFbRaw);
+    resolvedFallback = (parsedProjFb === true);
+  } else {
+    const parsedGlobalFb = parseCentralBoolValue_(globalCfg.use_paid_fallback);
+    resolvedFallback = (parsedGlobalFb === true);
+  }
+
+  return {
+    tierMode: resolvedMode,
+    usePaidFallback: resolvedFallback
+  };
+}
+
+function fetchCentralTierConfig_(projectKey) {
+  let props = null;
+  try {
+    props = PropertiesService.getScriptProperties();
+  } catch (e) {
+    return null;
+  }
+  const url = String(props.getProperty('TIER_CONFIG_URL') || '').trim();
+  if (!url) return null;
+  if (url.toLowerCase().indexOf('https://') !== 0) {
+    Logger.log('[CentralConfig] TIER_CONFIG_URL 非 https://，為安全起見忽略並退回本地設定。');
+    return null;
+  }
+
+  const cacheKey = 'CENTRAL_TIER_CONFIG_CACHE_V1';
+  try {
+    const cached = CacheService.getScriptCache().get(cacheKey);
+    if (cached) {
+      const parsedCache = JSON.parse(cached);
+      if (parsedCache && parsedCache.tierMode) {
+        return parsedCache;
+      }
+    }
+  } catch (e) {
+    // 忽略快取異常
+  }
+
+  const token = String(props.getProperty('TIER_CONFIG_TOKEN') || '').trim();
+  const headers = {
+    'User-Agent': 'personal-tools-tier-config'
+  };
+  if (url.toLowerCase().indexOf('https://api.github.com/') === 0) {
+    headers['Accept'] = 'application/vnd.github.raw+json';
+    headers['X-GitHub-Api-Version'] = '2022-11-28';
+  }
+  if (token) {
+    headers['Authorization'] = 'Bearer ' + token;
+  }
+
+  try {
+    const res = UrlFetchApp.fetch(url, {
+      method: 'get',
+      headers: headers,
+      muteHttpExceptions: true
+    });
+    const code = res.getResponseCode();
+    if (code !== 200) {
+      Logger.log('[CentralConfig] 讀取中央設定失敗（HTTP ' + code + '），退回本地設定。');
+      return null;
+    }
+    let payload = JSON.parse(res.getContentText());
+    if (payload && payload.encoding === 'base64' && typeof payload.content === 'string') {
+      const decoded = Utilities.newBlob(
+        Utilities.base64Decode(payload.content.replace(/\s+/g, ''))
+      ).getDataAsString('UTF-8');
+      payload = JSON.parse(decoded);
+    }
+    const resolved = resolveCentralTierPayload_(payload, projectKey);
+    if (!resolved) {
+      Logger.log('[CentralConfig] 中央設定格式無效，退回本地設定。');
+      return null;
+    }
+    try {
+      CacheService.getScriptCache().put(cacheKey, JSON.stringify(resolved), 300);
+    } catch (cacheErr) {
+      // 忽略快取寫入異常
+    }
+    return resolved;
+  } catch (err) {
+    Logger.log('[CentralConfig] 讀取中央設定異常，退回本地設定：' + maskApiKeyUrl_(err.message || err, [token]));
+    return null;
+  }
+}
+
 function getTierMode_(profileMap) {
+  const centralCfg = fetchCentralTierConfig_('daily-en-jp-study');
+  if (centralCfg && centralCfg.tierMode) {
+    return centralCfg.tierMode;
+  }
   let raw = '';
   try {
     if (profileMap && profileMap['TIER_MODE'] && profileMap['TIER_MODE'].value) {
@@ -322,7 +447,11 @@ function getGeminiConfig_() {
   const freeKey = explicitFree || legacyKey;
   const paidKey = String(props.getProperty('GEMINI_API_KEY_PAID') || '').trim();
   const rawFallback = String(props.getProperty('USE_PAID_FALLBACK') || '').trim().toLowerCase();
-  const usePaidFallback = (rawFallback === 'true' || rawFallback === '1' || rawFallback === 'yes' || rawFallback === 'on');
+  const localUsePaidFallback = (rawFallback === 'true' || rawFallback === '1' || rawFallback === 'yes' || rawFallback === 'on');
+  const centralCfg = fetchCentralTierConfig_('daily-en-jp-study');
+  const usePaidFallback = (centralCfg && typeof centralCfg.usePaidFallback === 'boolean')
+    ? centralCfg.usePaidFallback
+    : localUsePaidFallback;
   const hasDistinctPaidKey = Boolean(paidKey && paidKey !== freeKey);
   return {
     freeKey: freeKey,
